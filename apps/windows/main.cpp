@@ -1,4 +1,5 @@
 #include "gongwen.h"
+#include "fonts.h"
 #include "json.hpp"
 #include <windows.h>
 #include <windowsx.h>
@@ -15,16 +16,21 @@
 using namespace std;
 using Json=nlohmann::json;
 namespace {
-constexpr wchar_t title[]=L"公文排版助手 1.0.1";
+constexpr wchar_t title[]=L"公文排版助手 1.1.0";
 constexpr UINT progress=WM_APP+1,finished=WM_APP+2;
 enum Id {Add=10,Clear,Preview,Remove,Start,Settings,Open,SaveRoles,CancelRoles,Role,
-         Paragraphs,Page,Grid,Footer,Queue,Detail,Status,Fonts,Notes,Import=51,Export,Reset,Help};
+         Paragraphs,Page,Grid,Footer,Queue,Detail,Status,Fonts,FontList,Folder,Rescan,TempLoad,Install,Back,Replace,UseDefault,Import=51,Export,Reset,Help};
 constexpr COLORREF navy=RGB(20,51,85),blue=RGB(19,93,168),muted=RGB(86,104,128),white=RGB(255,255,255);
 HWND win;
 HFONT normal,strong,heading,small;
 int dpi=96;
 bool busy=false,review=false;
-wstring missing,notice;
+wstring missing,notice,fontDir,fontCounts;
+bool managing=false;
+HANDLE installer=nullptr;
+fontui::Catalog catalog;
+void checkFonts();
+Json effectiveTemplate();
 struct Job {
     wstring path,output,status=L"待处理",info;
     Json roles=Json::object();
@@ -64,9 +70,14 @@ void draw(HWND h) {
     box(dc,rect(0,0,822,78),RGB(238,245,252));
     auto icon=(HICON)GetClassLongPtrW(h,GCLP_HICON);
     DrawIconEx(dc,px(21),px(16),icon,px(46),px(46),0,nullptr,DI_NORMAL);
-    label(dc,rect(80,9,440,36),review?L"段落识别预览":title,heading,navy);
-    label(dc,rect(81,42,540,23),review?L"选择一行，用下方菜单修正类型。未列出的复杂段落保留原样。":L"本地离线处理    /    DOCX    /    另存副本",small,muted);
-    if(!review){
+    label(dc,rect(80,9,440,36),managing?L"字体管理":review?L"段落识别预览":title,heading,navy);
+    label(dc,rect(81,42,540,23),managing?L"离线字体包    /    仅处理模板缺失的字体    /    仅使用可信且已授权的文件":review?L"选择一行，用下方菜单修正类型。未列出的复杂段落保留原样。":L"本地离线处理    /    DOCX    /    另存副本",small,muted);
+    if(managing) {
+        label(dc,rect(24,87,508,36),L"目录  "+fontDir,small,navy,DT_PATH_ELLIPSIS);
+        label(dc,rect(24,341,772,31),fontCounts,strong,navy);
+        label(dc,rect(24,371,774,25),catalog.hint,small,muted);
+        label(dc,rect(24,427,774,25),L"临时加载期间请保持程序开启。永久安装需要管理员权限。若字体未显示，请重启 WPS。",small,muted);
+    } else if(!review){
         label(dc,rect(24,90,370,34),L"文档队列   "+to_wstring(jobs.size()),strong,navy);
         label(dc,rect(24,329,772,28),L"排版模板    "+wide(tpl.value("name","")),strong,navy);
         label(dc,rect(24,401,770,25),notice,small,missing.empty()?muted:RGB(158,88,13));
@@ -84,7 +95,7 @@ void draw(HWND h) {
     EndPaint(h,&ps);
 }
 void button(DRAWITEMSTRUCT *di) {
-    bool main=di->CtlID==Start || di->CtlID==SaveRoles || di->CtlID==Add;
+    bool main=di->CtlID==Install || di->CtlID==Start || di->CtlID==SaveRoles || di->CtlID==Add;
     bool disabled=di->itemState&ODS_DISABLED,pressed=di->itemState&ODS_SELECTED;
     auto dc=di->hDC;auto r=di->rcItem;
     COLORREF bg=disabled?RGB(239,242,246):pressed?RGB(12,65,119):main?blue:RGB(230,239,249);
@@ -112,13 +123,17 @@ void enableActions(){
     EnableWindow(item(Preview),!busy&&i>=0);
     EnableWindow(item(Open),!busy&&i>=0&&i<(int)jobs.size()&&!jobs[i].output.empty());
 }
-void switchView(bool edit) {
+void switchView(bool edit,bool fonts=false) {
+    managing=fonts;
     review=edit;
     for(int id:{Add,Clear,Preview,Remove,Start,Settings,Open,Fonts,Paragraphs,Page,Grid,Footer})
-        ShowWindow(item(id),edit?SW_HIDE:SW_SHOW);
-    ShowWindow(item(Queue),!edit&&!jobs.empty()?SW_SHOW:SW_HIDE);
+        ShowWindow(item(id),edit||fonts?SW_HIDE:SW_SHOW);
+    for(int id:{FontList,Folder,UseDefault,Rescan,Replace,TempLoad,Install,Back})
+        ShowWindow(item(id),fonts?SW_SHOW:SW_HIDE);
+    SetWindowPos(item(Status),nullptr,px(24),px(484),px(fonts?374:470),px(41),SWP_NOZORDER);
+    ShowWindow(item(Queue),!edit&&!fonts&&!jobs.empty()?SW_SHOW:SW_HIDE);
     for(int id:{Detail,Role,SaveRoles,CancelRoles}) ShowWindow(item(id),edit?SW_SHOW:SW_HIDE);
-    DragAcceptFiles(win,!busy&&!review);enableActions();
+    DragAcceptFiles(win,!busy&&!review&&!fonts);enableActions();
     InvalidateRect(win,nullptr,TRUE);
 }
 void refresh(int focus=0) {
@@ -229,7 +244,8 @@ unsigned __stdcall processBatch(void *param) {
     PostMessageW(win,finished,failed,0);return 0;
 }
 void start() {
-    Json opt={{"template",tpl}};
+    checkFonts();
+    Json opt={{"template",effectiveTemplate()}};
     bool any=false;
     for(auto [id,key]:initializer_list<pair<int,const char*>>{{Paragraphs,"paragraphs"},{Page,"page"},{Grid,"grid"},{Footer,"footer"}}) {
         bool yes=IsDlgButtonChecked(win,id)==BST_CHECKED;
@@ -271,23 +287,98 @@ void openResult(int i) {
     if((INT_PTR)ShellExecuteW(win,L"open",jobs[i].output.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
         message(L"未找到可用的默认程序，请用 WPS 打开文件。\n"+jobs[i].output);
 }
-int CALLBACK foundFont(const LOGFONTW*,const TEXTMETRICW*,DWORD,LPARAM p){*(bool*)p=true;return 0;}
+bool replaceFonts(){return IsDlgButtonChecked(win,Replace)==BST_CHECKED;}
+string utf8(const wstring& text) {
+    int n=WideCharToMultiByte(CP_UTF8,0,text.data(),int(text.size()),nullptr,0,nullptr,nullptr);
+    string bytes(n,0);
+    WideCharToMultiByte(CP_UTF8,0,text.data(),int(text.size()),bytes.data(),n,nullptr,nullptr);
+    return bytes;
+}
+Json effectiveTemplate() {
+    auto result=tpl;
+    if(replaceFonts()) for(auto key:gw::fonts::slots) {
+        auto name=wide(tpl.at(key).at("font").get<string>());
+        for(auto& r:catalog.rows) if(!r.replacement.empty() && gw::fonts::sameFamily(name,r.face))
+            result[key]["font"]=utf8(r.replacement);
+    }
+    return result;
+}
 void checkFonts(){
-    set<wstring> fonts;
-    for(auto key:{"title","body","heading1","heading2","heading3","heading4","latin","page_number"}) {
-        auto f=wide(tpl.at(key).at("font").get<string>());
-        if(f.empty() || f.size()>=LF_FACESIZE) throw runtime_error("模板字体名称无效");
-        fonts.insert(f);
+    gw::fonts::Names requested;
+    for(auto key:gw::fonts::slots) {
+        auto text=tpl.at(key).at("font").get<string>();
+        auto f=wide(text);
+        if(f.empty() || f.size()>=LF_FACESIZE || text.find(char(0))!=string::npos ||
+           f.find_first_of(L"\r\n\t")!=wstring::npos) throw runtime_error("模板字体名称无效");
+        if(none_of(requested.begin(),requested.end(),[&](auto& n){return gw::fonts::sameFamily(f,n);}))
+            requested.push_back(f);
     }
-    auto dc=GetDC(win);missing.clear();
-    for(auto &face:fonts) {
-        LOGFONTW lf{};lf.lfCharSet=DEFAULT_CHARSET;wcscpy(lf.lfFaceName,face.c_str());
-        bool found=false;EnumFontFamiliesExW(dc,&lf,foundFont,(LPARAM)&found,0);
-        if(!found) missing+=L"  "+face;
+    catalog=fontui::inspect(requested);
+    missing.clear();
+    for(auto& r:catalog.rows) if(!r.available) {
+        missing+=L"  "+r.face;
+        if(replaceFonts() && !r.replacement.empty()) missing+=L" → "+r.replacement;
     }
-    ReleaseDC(win,dc);
-    notice=missing.empty()?L"模板字体已检测到。自定义页脚和复杂段落将受到保护。":L"缺少字体，WPS 可能替换显示："+missing;
+    if(missing.empty()) notice=fontui::hasTemporary()?L"字体已就绪。临时加载期间请保持程序运行。":L"模板字体已检测到。自定义页脚和复杂段落将受到保护。";
+    else notice=(replaceFonts()?L"缺少字体，箭头表示副本采用的替代字体：":L"缺少字体，点击「字体管理」处理：")+missing;
     InvalidateRect(win,nullptr,TRUE);
+}
+void showFonts(const wstring& msg=L"") {
+    checkFonts();
+    SetCursor(LoadCursorW(nullptr,IDC_WAIT));
+    fontui::scan(catalog,fontDir);
+    int i=0,found=0,available=0,temp=0;
+    ListView_DeleteAllItems(item(FontList));
+    for(auto& r:catalog.rows) {
+        cell(FontList,i,0,r.face);
+        cell(FontList,i,1,r.available?(r.temporary?L"临时加载":L"已安装"):L"缺失");
+        cell(FontList,i,2,r.available?L"—":r.file.empty()?L"未找到匹配文件":fileName(r.file));
+        cell(FontList,i,3,r.replacement.empty()?L"—":r.replacement+(replaceFonts()?L"（启用）":L"（可选）"));
+        available+=r.available;temp+=r.temporary && r.available;found+=!r.file.empty();++i;
+    }
+    fontCounts=L"已安装 "+to_wstring(available-temp)+L"    临时 "+to_wstring(temp)+
+        L"    缺失 "+to_wstring(i-available)+L"    匹配文件 "+to_wstring(found);
+    switchView(false,true);
+    SetWindowTextW(item(TempLoad),fontui::hasTemporary()?L"卸载临时字体":L"临时加载");
+    EnableWindow(item(TempLoad),found || fontui::hasTemporary());
+    EnableWindow(item(Install),found!=0);
+    status(msg.empty()?(found?L"请核对字体名称与文件，再选择加载方式。":fontui::hasTemporary()?L"如需永久安装，先卸载临时字体。":i==available?L"无需安装字体。":L"未匹配的字体将保留模板名称或按勾选项替代。"):msg);
+    SetCursor(LoadCursorW(nullptr,IDC_ARROW));
+}
+void fontCommand(int id) {
+    if(installer) return;
+    switch(id) {
+        case Folder:{
+            auto path=fontui::chooseDirectory(win,fontDir);
+            if(!path.empty()) {fontDir=path;showFonts();}
+            break;
+        }
+        case UseDefault:fontDir=fontui::defaultDirectory();showFonts();break;
+        case Rescan:showFonts();break;
+        case Replace:showFonts(replaceFonts()?L"仅在新副本写入列表中已启用的替代字体。":L"已关闭替代，保留模板中的字体名称。");break;
+        case TempLoad:
+            if(fontui::hasTemporary()) showFonts(fontui::unloadTemporary()?L"已卸载临时字体。":L"部分字体未能卸载，请关闭 WPS 重试。");
+            else showFonts(fontui::loadTemporary(win,catalog));
+            break;
+        case Install:
+            if(!SetTimer(win,1,300,nullptr)) throw runtime_error("无法监测安装进度。");
+            try {installer=fontui::launchInstall(win,catalog);}
+            catch(...){KillTimer(win,1);throw;}
+            if(!installer) {KillTimer(win,1);showFonts(L"已取消安装。");break;}
+            for(int k:{Folder,UseDefault,Rescan,Replace,TempLoad,Install,Back}) EnableWindow(item(k),FALSE);
+            status(L"请在管理员窗口中核对并确认安装。");
+            break;
+        case Back:checkFonts();switchView(false);SetFocus(item(Fonts));
+            status(replaceFonts()?L"已启用字体替代，仅本次运行有效。":L"排版将使用模板指定的字体。");break;
+    }
+}
+void finishInstall() {
+    if(!installer || WaitForSingleObject(installer,0)==WAIT_TIMEOUT) return;
+    KillTimer(win,1);
+    DWORD code=1;GetExitCodeProcess(installer,&code);CloseHandle(installer);installer=nullptr;
+    for(int k:{Folder,UseDefault,Rescan,Replace,TempLoad,Install,Back}) EnableWindow(item(k),TRUE);
+    showFonts(code==ERROR_CANCELLED?L"已取消安装。":code?L"部分字体安装失败。请核对列表并检查权限、文件和同名字体。":
+        L"已完成安装并重新检测。如未显示，请重启 WPS。");
 }
 void menu() {
     HMENU m=CreatePopupMenu();
@@ -300,7 +391,7 @@ void menu() {
     auto id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTALIGN,rect.right,rect.bottom,0,win,nullptr);
     DestroyMenu(m);
     if(id==Help) {
-        message(L"公文排版助手  1.0.1\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。网格为目标值，分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
+        message(L"公文排版助手  1.1.0\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。网格为目标值，分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
     } else if(id==Reset || id==Import) {
         auto before=tpl;
         try {
@@ -361,13 +452,31 @@ void initUI() {
         make(id,L"BUTTON",s,WS_TABSTOP|BS_AUTOCHECKBOX,x,362,w,30);
         CheckDlgButton(win,id,BST_CHECKED);x+=w;
     }
-    btn(Fonts,L"检测字体",689,359,109);
+    btn(Fonts,L"字体管理",689,359,109);
+    btn(Back,L"返回队列",670,21,128,37);
+    btn(UseDefault,L"默认目录",548,88,108);
+    btn(Folder,L"选择文件夹…",666,88,132);
+    auto list=make(FontList,WC_LISTVIEWW,L"",WS_TABSTOP|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS,24,134,774,202);
+    ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
+    ListView_SetTextColor(list,navy);
+    int column=0;
+    for(auto [name,width]:initializer_list<pair<const wchar_t*,int>>{
+        {L"模板字体",184},{L"状态",107},{L"字体包文件",272},{L"替代字体",183}}) {
+        LVCOLUMNW v{};v.mask=LVCF_WIDTH|LVCF_TEXT;v.cx=px(width);v.pszText=(LPWSTR)name;
+        ListView_InsertColumn(list,column++,&v);
+    }
+    make(Replace,L"BUTTON",L"缺失时自动使用可用的替代字体（会写入新副本，仅本次运行有效）",WS_TABSTOP|BS_AUTOCHECKBOX,24,396,772,30);
+    btn(Rescan,L"重新检测",407,479,96,42);
+    btn(TempLoad,L"临时加载",513,479,121,42);
+    btn(Install,L"一键安装缺失字体",644,479,154,42);
+    fontDir=fontui::defaultDirectory();
     make(Status,L"STATIC",L"请添加 DOCX 文件，支持批量排版。",SS_LEFT|SS_NOPREFIX|SS_ENDELLIPSIS,24,484,470,41);
     btn(Open,L"打开副本",507,479,120,42);btn(Start,L"一键排版",639,479,159,42);
     checkFonts();switchView(false);
 }
 void command(int id,int code) {
     if(busy) return;
+    if(managing){fontCommand(id);return;}
     int i=selected(Queue);
     if(review) {
         int k=selected(Detail);
@@ -391,7 +500,7 @@ void command(int id,int code) {
         case Start:if(!jobs.empty()) start();break;
         case Settings:menu();break;
         case Open:openResult(i);break;
-        case Fonts:checkFonts();message(missing.empty()?L"已检测到全部模板字体。":notice+L"\n\n程序仍会写入指定字体名称。请在使用文档的设备上检查字体。");break;
+        case Fonts:showFonts();SetFocus(item(FontList));break;
     }
 }
 LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
@@ -428,7 +537,7 @@ LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
                     vector<wchar_t> path(DragQueryFileW(d,i,nullptr,0)+1);
                     DragQueryFileW(d,i,path.data(),(UINT)path.size());paths.emplace_back(path.data());
                 }
-                DragFinish(d);if(!review&&!busy) addFiles(paths);return 0;
+                DragFinish(d);if(!review&&!busy&&!managing) addFiles(paths);return 0;
             }
             case progress:{
                 unique_ptr<Update> u((Update*)l);auto i=u->index;
@@ -441,7 +550,9 @@ LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
                     (w?L"双击未处理的行查看原因。":L"请用 WPS 核对版式。"));
                 return 0;
             }
-            case WM_CLOSE:if(busy){message(L"正在保存文档，完成后即可退出。");return 0;}break;
+            case WM_TIMER:if(w==1){finishInstall();return 0;}break;
+            case WM_CLOSE:if(installer){message(L"请先完成或取消字体安装。");return 0;}
+                if(busy){message(L"正在保存文档，完成后即可退出。");return 0;}break;
             case WM_DESTROY:PostQuitMessage(0);return 0;
         }
     } catch(const exception &e) {
@@ -452,6 +563,13 @@ LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
 }
 }
 int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR,int show) {
+    int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if(argv && argc>1 && !wcscmp(argv[1],L"--install-fonts")) {
+        int rc=1;
+        try {rc=fontui::install(argc,argv);} catch(...) {}
+        LocalFree(argv);return rc;
+    }
+    HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&controls);
     HDC dc=GetDC(nullptr);dpi=GetDeviceCaps(dc,LOGPIXELSY);ReleaseDC(nullptr,dc);
@@ -470,7 +588,6 @@ int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR,int show) {
     HWND h=CreateWindowW(wc.lpszClassName,title,style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,instance,nullptr);
     if(!h)return 1;
     ShowWindow(h,show);UpdateWindow(h);
-    int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
     if(argv && argc>1) addFiles(vector<wstring>(argv+1,argv+argc));
     if(argv) LocalFree(argv);
     MSG msg{};
@@ -480,6 +597,8 @@ int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR,int show) {
             if(next) SetFocus(next);
         } else {TranslateMessage(&msg);DispatchMessageW(&msg);}
     }
+    fontui::unloadTemporary();
+    if(SUCCEEDED(com)) CoUninitialize();
     for(auto f:{normal,strong,heading,small}) DeleteObject(f);
     return 0;
 }

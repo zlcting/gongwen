@@ -25,6 +25,8 @@
   "heading2": { "font": "楷体_GB2312", "size": 16 },
   "heading3": { "font": "仿宋_GB2312", "size": 16 },
   "heading4": { "font": "仿宋_GB2312", "size": 16 },
+  "mark": { "font": "黑体" },
+  "signer_name": { "font": "楷体_GB2312" },
   "latin": { "font": "Times New Roman" },
   "page_number": {
     "font": "宋体",

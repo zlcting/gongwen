@@ -3,3 +3,7 @@ build/
 dist/
 .DS_Store
 __pycache__/
+/fonts/
+*.[tT][tT][fF]
+*.[oO][tT][fF]
+*.[tT][tT][cC]

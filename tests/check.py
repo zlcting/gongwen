@@ -118,6 +118,18 @@ class Format(unittest.TestCase):
         self.src,self.dst=self.dst,self.dst.with_name('second.docx')
         self.call()
         self.assertEqual(self.parts,before)
+    def test_substitute_fonts(self):
+        self.fixture(''.join(map(para,['000123','签发人：张某','测试通知','（一）范围','具体内容。'])))
+        template={k:{'font':v} for k,v in [('title','宋体'),('body','仿宋'),('mark','黑体'),
+                  ('heading2','楷体'),('signer_name','楷体')]}
+        self.call({'template':template,'roles':dict(enumerate(['mark','signer','title','heading2','body']))})
+        for i,face in enumerate(['黑体','楷体','宋体','楷体','仿宋']):
+            self.assertEqual(get(node(self.body[i][-1],'w:rPr/w:rFonts'),'eastAsia'),face)
+        self.assertEqual(get(node(self.body[1][1],'w:rPr/w:rFonts'),'eastAsia'),'仿宋')
+        self.assertEqual(get(node(self.body[3][-1],'w:rPr/w:sz'),'val'),'32')
+    def test_invalid_signer_font(self):
+        self.fixture()
+        self.call({'template':{'signer_name':{'font':'\0'}}},error=True)
     def test_sections(self):
         self.fixture('<w:p><w:pPr><w:sectPr><w:pgSz w:orient="landscape"/></w:sectPr></w:pPr></w:p>'+para("标题"),'<w:titlePg/>')
         self.call()

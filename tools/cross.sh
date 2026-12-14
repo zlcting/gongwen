@@ -27,4 +27,4 @@ for f in "${@}"; do
 done
 zig lld-link /lldmingw /alternatename:__image_base__=___ImageBase /machine:x86 /safeseh:no /subsystem:windows,6.01 /opt:ref /map:.build/win/GongWen.map /stack:8388608 /out:"${OUTPUT:-dist/GongWen.exe}" \
  "$sys/lib/crt2.o" "$gcc/crtbegin.o" "${objects[@]}" "$gcc/libstdc++.a" "$gcc/libgcc.a" "$gcc/libgcc_eh.a" \
- "$sys/lib"/lib{mingw32,mingwex,msvcrt,moldname,comdlg32,comctl32,shell32,gdi32,user32,advapi32,kernel32}.a "$gcc/crtend.o"
+ "$sys/lib"/lib{mingw32,mingwex,msvcrt,moldname,comdlg32,comctl32,shell32,gdi32,user32,ole32,advapi32,kernel32}.a "$gcc/crtend.o"

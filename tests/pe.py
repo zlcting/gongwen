@@ -24,7 +24,7 @@ while u32(i+12):
     dll=data[locate(u32(i+12)):].split(b'\0')[0].decode().lower()
     names.add(dll)
     i+=20
-assert names=={s+'.dll' for s in 'comctl32 comdlg32 kernel32 gdi32 msvcrt shell32 user32'.split()},names
+assert names=={s+'.dll' for s in 'advapi32 ole32 comctl32 comdlg32 kernel32 gdi32 msvcrt shell32 user32'.split()},names
 assert b'asInvoker' in data and b'GongWen.Desktop' in data
 assert '公文排版助手'.encode('utf-16le') in data
 assert (Path(__file__).resolve().parents[1]/'apps/windows/licenses.txt').read_bytes() in data

@@ -1,4 +1,5 @@
 #include "gongwen.h"
+#include "font_catalog.h"
 #include "roles.h"
 #include "package.h"
 #include "template.h"
@@ -82,7 +83,7 @@ static void formatParagraph(Node p,const Line &l,const Json &t,int dateWidth,boo
     const auto &spec=(title || heading)?t.at(role):b;
     int size=num(spec,"size",2), line=num(title?spec:b,"line_spacing",20);
     auto cn=spec.at("font").get<string>(), latin=t.at("latin").at("font").get<string>();
-    if(role=="mark") cn="黑体";
+    if(role=="mark") cn=t.at("mark").at("font").get<string>();
     Node pr=props(p,"w:pPr");
     if(title || heading || role=="signature") val(pr,"w:keepNext",1);
     if(heading) val(pr,"w:outlineLvl",role.back()-'1');
@@ -125,7 +126,7 @@ static void formatParagraph(Node p,const Line &l,const Json &t,int dateWidth,boo
             }
             font(props(r,"w:rPr"),cn,latin,size);
             name=cut!=0;
-        } else font(props(r,"w:rPr"),name?"楷体_GB2312":cn,latin,size);
+        } else font(props(r,"w:rPr"),name?t.at("signer_name").at("font").get<string>():cn,latin,size);
         r=next;
     }
 }
@@ -321,10 +322,10 @@ static void process(Package &pkg,const Json &options,Json &report,gw_result *res
     auto t=Json::parse(kDefault);
     if(options.contains("template")) t.merge_patch(options.at("template"));
     check(t.at("page").at("paper")=="A4","当前仅支持 A4 纸张");
-    for(auto key:{"title","body","heading1","heading2","heading3","heading4","page_number","latin"}) {
+    for(auto key:fonts::slots) {
         auto face=t.at(key).at("font").get<string>();
-        check(!face.empty() && chars(face)<32 && face.find_first_of("\t\r\n")==string::npos,"模板字体名称不正确");
-        if(strcmp(key,"latin")) check(num(t.at(key),"size",2)>=2,"字号小于 1 磅");
+        check(!face.empty() && face.find(char(0))==string::npos && chars(face)<32 && face.find_first_of("\t\r\n")==string::npos,"模板字体名称不正确");
+        if(strcmp(key,"latin") && strcmp(key,"mark") && strcmp(key,"signer_name")) check(num(t.at(key),"size",2)>=2,"字号小于 1 磅");
     }
     for(auto key:{"title","body"}) check(num(t.at(key),"line_spacing",20)>=20,"行距必须大于或等于 1 磅");
     for(auto a:{t.at("title").at("alignment"),t.at("page_number").at("odd"),t.at("page_number").at("even")})
