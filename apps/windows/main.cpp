@@ -15,7 +15,7 @@
 using namespace std;
 using Json=nlohmann::json;
 namespace {
-constexpr wchar_t title[]=L"公文排版助手";
+constexpr wchar_t title[]=L"公文排版助手 1.0.1";
 constexpr UINT progress=WM_APP+1,finished=WM_APP+2;
 enum Id {Add=10,Clear,Preview,Remove,Start,Settings,Open,SaveRoles,CancelRoles,Role,
          Paragraphs,Page,Grid,Footer,Queue,Detail,Status,Fonts,Notes,Import=51,Export,Reset,Help};
@@ -300,7 +300,7 @@ void menu() {
     auto id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTALIGN,rect.right,rect.bottom,0,win,nullptr);
     DestroyMenu(m);
     if(id==Help) {
-        message(L"公文排版助手  1.0.0\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。网格为目标值，分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
+        message(L"公文排版助手  1.0.1\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。网格为目标值，分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
     } else if(id==Reset || id==Import) {
         auto before=tpl;
         try {

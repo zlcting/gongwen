@@ -1,4 +1,4 @@
-# 公文排版助手 1.0.0 试用版
+# 公文排版助手 1.0.1 试用版
 
 将普通 DOCX 排版为可编辑副本。面向 Windows 7 到 Windows 11，采用 Win32 x86 单文件程序和独立 C++17 内核。WPS 通过 DOCX 读写兼容，无需开启宏或安装插件。程序不调用联网服务，打开副本使用系统的 DOCX 默认应用。
 
@@ -27,7 +27,7 @@
 
 不改写表格单元格、文本框及含图片、域、修订等复杂段落的文字格式。图片锚点和表格位置可能随页面变化。跳过加密、受保护、启用修订、签名及严格模式等不支持的文档。程序不执行宏，也不清理原件内已有的链接和对象。
 
-当前通过 macOS 上的核心测试、LibreOffice 样稿渲染、Windows EXE 静态检查。尚未在 Windows 和 WPS 实机运行验收。程序未做代码签名。
+1.0.1 修复了 1.0.0 添加文件时可能闪退的问题。已在 Windows 11 上用中文文件名的 DOCX 验证添加文件、识别预览、生成副本及 WPS 打开副本。其余 Windows 版本尚未实机验证。程序未做代码签名。
 
 ## 代码与构建
 
@@ -52,5 +52,7 @@ bash tools/prepare-macos.sh
 bash tools/build-win.sh
 python3 tests/pe.py dist/GongWen.exe
 ```
+
+32 位 MinGW 下，Clang 和 GCC 12 对空迭代器标签的传参方式有差异。交叉构建通过 tools/mingw-string.h 让 Clang 同时编译字符串截取和构造函数，并检查链接映射，防止混用两种调用约定。
 
 Windows 本机可用相容 Win7 的 x86 工具链通过 CMake 构建 GongWen 目标。更换工具链后需要重新核对导入表。测试样稿由 tests/sample.py 生成，需要 python-docx。

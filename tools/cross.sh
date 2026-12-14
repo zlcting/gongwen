@@ -17,7 +17,7 @@ for f in "${@}"; do
   obj="$out/$(basename "$f").obj"
   objects+=("$obj")
   if [[ "$f" == *.cpp ]]; then
-    clang++ "${flags[@]}" -std=c++17 -nostdinc++ -isystem "$cxx" -isystem "$cxx/i686-w64-mingw32" -isystem "$cxx/backward" -isystem "$sys/include" -c "$f" -o "$obj"
+    clang++ "${flags[@]}" -std=c++17 -include tools/mingw-string.h -nostdinc++ -isystem "$cxx" -isystem "$cxx/i686-w64-mingw32" -isystem "$cxx/backward" -isystem "$sys/include" -c "$f" -o "$obj"
   elif [[ "$f" == *.rc ]]; then
     zig rc /c 65001 /i apps/windows /fo "$obj.res" -- "$f"
     objects[ $((${#objects[@]}-1)) ]="$obj.res"
@@ -25,6 +25,6 @@ for f in "${@}"; do
     clang "${flags[@]}" -isystem "$sys/include" -c "$f" -o "$obj"
   fi
 done
-zig lld-link /lldmingw /alternatename:__image_base__=___ImageBase /machine:x86 /safeseh:no /subsystem:windows,6.01 /opt:ref /stack:8388608 /out:"${OUTPUT:-dist/GongWen.exe}" \
+zig lld-link /lldmingw /alternatename:__image_base__=___ImageBase /machine:x86 /safeseh:no /subsystem:windows,6.01 /opt:ref /map:.build/win/GongWen.map /stack:8388608 /out:"${OUTPUT:-dist/GongWen.exe}" \
  "$sys/lib/crt2.o" "$gcc/crtbegin.o" "${objects[@]}" "$gcc/libstdc++.a" "$gcc/libgcc.a" "$gcc/libgcc_eh.a" \
  "$sys/lib"/lib{mingw32,mingwex,msvcrt,moldname,comdlg32,comctl32,shell32,gdi32,user32,advapi32,kernel32}.a "$gcc/crtend.o"

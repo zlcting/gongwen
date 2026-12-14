@@ -9,7 +9,7 @@ subprocess.run([sys.executable,root/'tests/pe.py',exe],check=True)
 manual=(root/'README.md').read_text(encoding='utf8').split('## 代码与构建')[0].replace('dist/GongWen.exe','GongWen.exe')
 manual+='\n## 随包样稿\n\n用 sample.docx 试排，打开生成的副本，与 expected.docx 比较。示例使用虚构内容，包含四级标题、附件、署名、日期和第二页的表格。\n'
 manual=manual.replace(chr(96),'').replace('## ','').replace('# ','').replace('\n','\r\n')
-out=dist/'GongWen-1.0.0-win32.zip'
+out=dist/'GongWen-1.0.1-win32.zip'
 with tempfile.TemporaryDirectory() as d:
     formatted=Path(d)/'expected.docx'
     subprocess.run([root/'.build/native/gw',sample,formatted],check=True)
