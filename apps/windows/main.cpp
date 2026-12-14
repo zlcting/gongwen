@@ -1,0 +1,485 @@
+#include "gongwen.h"
+#include "json.hpp"
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <shellapi.h>
+#include <process.h>
+#include <algorithm>
+#include <memory>
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
+using namespace std;
+using Json=nlohmann::json;
+namespace {
+constexpr wchar_t title[]=L"公文排版助手";
+constexpr UINT progress=WM_APP+1,finished=WM_APP+2;
+enum Id {Add=10,Clear,Preview,Remove,Start,Settings,Open,SaveRoles,CancelRoles,Role,
+         Paragraphs,Page,Grid,Footer,Queue,Detail,Status,Fonts,Notes,Import=51,Export,Reset,Help};
+constexpr COLORREF navy=RGB(20,51,85),blue=RGB(19,93,168),muted=RGB(86,104,128),white=RGB(255,255,255);
+HWND win;
+HFONT normal,strong,heading,small;
+int dpi=96;
+bool busy=false,review=false;
+wstring missing,notice;
+struct Job {
+    wstring path,output,status=L"待处理",info;
+    Json roles=Json::object();
+    FILETIME stamp{};
+};
+vector<Job> jobs;
+int current=-1;
+Json tpl,lines,edits;
+struct Choice {const char *id; const wchar_t *label;};
+const Choice choices[]={{"title",L"主标题"},{"recipient",L"主送机关"},{"body",L"正文"},
+    {"heading1",L"一级标题"},{"heading2",L"二级标题"},{"heading3",L"三级标题"},{"heading4",L"四级标题"},
+    {"attachment",L"附件说明"},{"signature",L"发文机关署名"},{"date",L"成文日期"},
+    {"number",L"发文字号"},{"signer",L"签发人"},{"mark",L"份号 / 密级 / 紧急程度"},
+    {"issuer",L"原有红头（保留）"},{"keep",L"保留原格式"}};
+int px(int n){return MulDiv(n,dpi,96);}
+RECT rect(int x,int y,int w,int h){return {px(x),px(y),px(x+w),px(y+h)};}
+HWND item(int id){return GetDlgItem(win,id);}
+wstring wide(const string &s) {
+    if(s.empty()) return {};
+    int n=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,nullptr,0);
+    if(n<=0) return {};
+    wstring t(n,L'\0'); MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,t.data(),n);t.pop_back();return t;
+}
+wstring fileName(const wstring &s){return s.substr(s.find_last_of(L"\\/")+1);}
+void message(const wstring &s,bool error=false){MessageBoxW(win,s.c_str(),title,MB_OK|(error?MB_ICONWARNING:MB_ICONINFORMATION));}
+void status(const wstring &s){SetWindowTextW(item(Status),s.c_str());}
+void label(HDC dc,RECT area,const wstring &s,HFONT f,COLORREF color,UINT align=DT_LEFT) {
+    SelectObject(dc,f);SetTextColor(dc,color);SetBkMode(dc,TRANSPARENT);
+    DrawTextW(dc,s.c_str(),-1,&area,align|DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+}
+void box(HDC dc,RECT rc,COLORREF bg) {
+    SetDCBrushColor(dc,bg);FillRect(dc,&rc,(HBRUSH)GetStockObject(DC_BRUSH));
+}
+void draw(HWND h) {
+    PAINTSTRUCT ps{};auto dc=BeginPaint(h,&ps);
+    RECT rc; GetClientRect(h,&rc);box(dc,rc,white);
+    box(dc,rect(0,0,822,78),RGB(238,245,252));
+    auto icon=(HICON)GetClassLongPtrW(h,GCLP_HICON);
+    DrawIconEx(dc,px(21),px(16),icon,px(46),px(46),0,nullptr,DI_NORMAL);
+    label(dc,rect(80,9,440,36),review?L"段落识别预览":title,heading,navy);
+    label(dc,rect(81,42,540,23),review?L"选择一行，用下方菜单修正类型。未列出的复杂段落保留原样。":L"本地离线处理    /    DOCX    /    另存副本",small,muted);
+    if(!review){
+        label(dc,rect(24,90,370,34),L"文档队列   "+to_wstring(jobs.size()),strong,navy);
+        label(dc,rect(24,329,772,28),L"排版模板    "+wide(tpl.value("name","")),strong,navy);
+        label(dc,rect(24,401,770,25),notice,small,missing.empty()?muted:RGB(158,88,13));
+        label(dc,rect(24,428,772,24),L"输出到原目录，文件名追加“_已排版”。重名自动编号，双击已完成的行可打开副本。",small,muted);
+        if(jobs.empty()) {
+            box(dc,rect(24,135,774,181),RGB(246,249,253));
+            label(dc,rect(30,182,762,42),L"将 DOCX 文件拖到这里",strong,blue,DT_CENTER);
+            label(dc,rect(30,224,762,28),L"也可以点击右上角「添加文件」多选文档",normal,muted,DT_CENTER);
+        }
+    } else {
+        label(dc,rect(24,86,772,32),fileName(jobs[current].path),strong,navy);
+        label(dc,rect(24,415,114,32),L"所选段落类型",normal,navy);
+    }
+    box(dc,rect(24,463,774,1),RGB(220,229,238));
+    EndPaint(h,&ps);
+}
+void button(DRAWITEMSTRUCT *di) {
+    bool main=di->CtlID==Start || di->CtlID==SaveRoles || di->CtlID==Add;
+    bool disabled=di->itemState&ODS_DISABLED,pressed=di->itemState&ODS_SELECTED;
+    auto dc=di->hDC;auto r=di->rcItem;
+    COLORREF bg=disabled?RGB(239,242,246):pressed?RGB(12,65,119):main?blue:RGB(230,239,249);
+    SelectObject(dc,GetStockObject(NULL_PEN)); SelectObject(dc,GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc,bg);RoundRect(dc,r.left,r.top,r.right,r.bottom,px(9),px(9));
+    wchar_t text[100]={};GetWindowTextW(di->hwndItem,text,100);
+    label(dc,r,text,main?strong:normal,disabled?RGB(147,159,174):main||pressed?white:blue,DT_CENTER);
+    if(di->itemState&ODS_FOCUS){InflateRect(&r,-3,-3);DrawFocusRect(dc,&r);}
+}
+int selected(int id){return ListView_GetNextItem(item(id),-1,LVNI_SELECTED);}
+void cell(int id,int i,int col,const wstring &s) {
+    LVITEMW row{}; row.mask=LVIF_TEXT;row.iItem=i;row.iSubItem=col;row.pszText=const_cast<wchar_t*>(s.c_str());
+    if(!col) ListView_InsertItem(item(id),&row);
+    else ListView_SetItem(item(id),&row);
+}
+void selectRow(int id,int i) {
+    ListView_SetItemState(item(id),i,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+    ListView_EnsureVisible(item(id),i,FALSE);
+}
+void enableActions(){
+    int i=selected(Queue);
+    for(int id:{Add,Clear,Settings,Fonts,Paragraphs,Grid,Page,Footer}) EnableWindow(item(id),!busy);
+    EnableWindow(item(Start),!busy&&!jobs.empty());
+    EnableWindow(item(Remove),!busy&&i>=0);
+    EnableWindow(item(Preview),!busy&&i>=0);
+    EnableWindow(item(Open),!busy&&i>=0&&i<(int)jobs.size()&&!jobs[i].output.empty());
+}
+void switchView(bool edit) {
+    review=edit;
+    for(int id:{Add,Clear,Preview,Remove,Start,Settings,Open,Fonts,Paragraphs,Page,Grid,Footer})
+        ShowWindow(item(id),edit?SW_HIDE:SW_SHOW);
+    ShowWindow(item(Queue),!edit&&!jobs.empty()?SW_SHOW:SW_HIDE);
+    for(int id:{Detail,Role,SaveRoles,CancelRoles}) ShowWindow(item(id),edit?SW_SHOW:SW_HIDE);
+    DragAcceptFiles(win,!busy&&!review);enableActions();
+    InvalidateRect(win,nullptr,TRUE);
+}
+void refresh(int focus=0) {
+    ListView_DeleteAllItems(item(Queue));
+    int i=0;
+    for(auto &job:jobs) {
+        cell(Queue,i,0,fileName(job.path));cell(Queue,i,1,job.status);
+        cell(Queue,i,2,job.info.empty()?job.path:job.info);++i;
+    }
+    if(i) selectRow(Queue,min(focus,i-1));
+    switchView(false);
+}
+void addFiles(const vector<wstring> &paths) {
+    if(paths.empty()) return;
+    int start=jobs.size(),bad=0;
+    for(auto &s:paths) {
+        if(s.size()<6 || _wcsicmp(s.c_str()+s.size()-5,L".docx") || fileName(s).find(L"~$")==0){++bad;continue;}
+        if(none_of(jobs.begin(),jobs.end(),[&](auto &j){return !_wcsicmp(j.path.c_str(),s.c_str());}))
+            jobs.push_back(Job{s});
+    }
+    refresh(start);
+    status(bad?L"已跳过非 DOCX 或临时文件，请用 WPS 另存为 DOCX。":L"选中一份文档可预览段落类型。");
+}
+vector<wstring> choose(bool config) {
+    vector<wchar_t> buf(65536);
+    OPENFILENAMEW of{};of.lStructSize=sizeof(of);of.hwndOwner=win;
+    of.lpstrFilter=config?L"排版模板 (*.json)\0*.json\0":L"Word 文档 (*.docx)\0*.docx\0";
+    of.lpstrFile=buf.data();of.nMaxFile=buf.size();
+    of.Flags=OFN_FILEMUSTEXIST|OFN_EXPLORER|OFN_NOCHANGEDIR|(config?0:OFN_ALLOWMULTISELECT);
+    if(!GetOpenFileNameW(&of)) return {};
+    wstring first=buf.data();
+    wchar_t *p=buf.data()+first.size()+1;
+    if(!*p) return {first};
+    vector<wstring> out;
+    while(*p){out.push_back(first+L"\\"+p);p+=wcslen(p)+1;}
+    return out;
+}
+struct Handle {
+    HANDLE h;
+    ~Handle(){if(h!=INVALID_HANDLE_VALUE) CloseHandle(h);}
+};
+vector<unsigned char> readFile(const wstring &path,FILETIME &stamp,DWORD limit=100*1024*1024) {
+    Handle f{CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr)};
+    if(f.h==INVALID_HANDLE_VALUE) throw runtime_error("无法读取，请关闭占用文件的程序或缩短路径");
+    LARGE_INTEGER size{};
+    if(!GetFileSizeEx(f.h,&size) || size.QuadPart<1 || size.QuadPart>limit) throw runtime_error("文件为空或超过大小限制");
+    GetFileTime(f.h,nullptr,nullptr,&stamp);
+    vector<unsigned char> data((size_t)size.QuadPart);
+    DWORD read=0;
+    if(!ReadFile(f.h,data.data(),DWORD(data.size()),&read,nullptr) || read!=data.size()) throw runtime_error("读取文件失败");
+    return data;
+}
+wstring save(const wstring &src,const unsigned char *data,size_t len) {
+    wstring base=src.substr(0,src.size()-5)+L"_已排版";
+    for(int i=0;i<10000;i++) {
+        wstring path=base+(i?L" ("+to_wstring(i)+L")":L"")+L".docx";
+        HANDLE f=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(f==INVALID_HANDLE_VALUE) {
+            if(GetLastError()==ERROR_FILE_EXISTS || GetLastError()==ERROR_ALREADY_EXISTS) continue;
+            throw runtime_error("原目录不可写或路径过长，请移到可写目录");
+        }
+        DWORD written=0;
+        bool ok=data && len && WriteFile(f,data,DWORD(len),&written,nullptr) && written==len && FlushFileBuffers(f);
+        if(!CloseHandle(f) || !ok){DeleteFileW(path.c_str());throw runtime_error("保存失败，请检查剩余空间");}
+        return path;
+    }
+    throw runtime_error("输出文件重名过多");
+}
+struct Result {
+    gw_result value{};
+    ~Result(){gw_release(&value);}
+};
+Json run(Job &j,Json options,bool inspect) {
+    FILETIME stamp{};
+    auto input=readFile(j.path,stamp);
+    if(!inspect && !j.roles.empty() && CompareFileTime(&stamp,&j.stamp)!=0)
+        throw runtime_error("原文已更改，请重新预览并确认");
+    if(inspect && CompareFileTime(&stamp,&j.stamp)!=0) j.roles=Json::object();
+    if(inspect) j.stamp=stamp;
+    options["inspect"]=inspect;
+    if(!inspect) options["roles"]=j.roles;
+    Result result;
+    auto &r=result.value;
+    int rc=gw_format(input.data(),input.size(),options.dump().c_str(),&r);
+    if(!r.report) throw runtime_error("内存不足，无法排版");
+    auto report=Json::parse(r.report);
+    if(rc) throw runtime_error(report.value("error","无法处理文档"));
+    if(!inspect) {
+        j.output=save(j.path,r.data,r.size);
+        j.status=L"完成 · "+to_wstring(report["paragraphs"].get<int>())+L" 段";
+        j.info=fileName(j.output);
+        for(auto &w:report["warnings"]) j.info=L"提示："+wide(w.get<string>())+L"  "+j.info;
+    }
+    return report;
+}
+struct Batch {vector<Job> inputs;Json options;};
+struct Update {int index;Job job;};
+unsigned __stdcall processBatch(void *param) {
+    unique_ptr<Batch> batch((Batch*)param);
+    int failed=0,i=0;
+    for(auto &j:batch->inputs) {
+        j.output.clear();
+        try {run(j,batch->options,false);}
+        catch(const exception &e){j.status=L"未处理";j.info=wide(e.what());++failed;}
+        auto change=new Update{i++,std::move(j)};
+        if(!PostMessageW(win,progress,0,(LPARAM)change)) delete change;
+    }
+    PostMessageW(win,finished,failed,0);return 0;
+}
+void start() {
+    Json opt={{"template",tpl}};
+    bool any=false;
+    for(auto [id,key]:initializer_list<pair<int,const char*>>{{Paragraphs,"paragraphs"},{Page,"page"},{Grid,"grid"},{Footer,"footer"}}) {
+        bool yes=IsDlgButtonChecked(win,id)==BST_CHECKED;
+        opt[key]=yes;any|=yes;
+    }
+    if(!any){message(L"请至少选择一项排版内容。");return;}
+    auto work=new Batch{jobs,opt};
+    busy=true;switchView(false);status(L"正在排版，请稍候…");
+    auto thread=(HANDLE)_beginthreadex(nullptr,0,processBatch,work,0,nullptr);
+    if(thread) CloseHandle(thread);
+    else {delete work;busy=false;switchView(false);status(L"无法启动处理任务。");}
+}
+string roleKey(int i){return to_string(lines[i].at("index").get<int>());}
+int choiceIndex(int i){
+    string role=edits.value(roleKey(i),lines[i].at("role").get<string>());
+    for(int j=0;j<(int)size(choices);j++) if(role==choices[j].id) return j;
+    return 0;
+}
+void preview(int i) {
+    if(i<0) return;
+    SetCursor(LoadCursorW(nullptr,IDC_WAIT));
+    auto report=run(jobs[i],Json::object(),true);
+    lines =std::move(report["lines"]);edits=jobs[i].roles;
+    if(lines.empty()){message(L"没有可编辑段落。表格、图片、修订等内容会自动保留。");return;}
+    current=i;
+    auto list=item(Detail);
+    SendMessageW(list,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(list);
+    for(int k=0;k<(int)lines.size();k++) {
+        cell(Detail,k,0,to_wstring(lines[k]["index"].get<int>()+1));
+        cell(Detail,k,1,choices[choiceIndex(k)].label);
+        cell(Detail,k,2,wide(lines[k].at("text").get<string>()));
+    }
+    SendMessageW(list,WM_SETREDRAW,TRUE,0);
+    switchView(true);selectRow(Detail,0);SetFocus(list);
+    status(L"确认后返回队列，点击「一键排版」生成副本。");
+}
+void openResult(int i) {
+    if(i<0 || jobs[i].output.empty()) return;
+    if((INT_PTR)ShellExecuteW(win,L"open",jobs[i].output.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
+        message(L"未找到可用的默认程序，请用 WPS 打开文件。\n"+jobs[i].output);
+}
+int CALLBACK foundFont(const LOGFONTW*,const TEXTMETRICW*,DWORD,LPARAM p){*(bool*)p=true;return 0;}
+void checkFonts(){
+    set<wstring> fonts;
+    for(auto key:{"title","body","heading1","heading2","heading3","heading4","latin","page_number"}) {
+        auto f=wide(tpl.at(key).at("font").get<string>());
+        if(f.empty() || f.size()>=LF_FACESIZE) throw runtime_error("模板字体名称无效");
+        fonts.insert(f);
+    }
+    auto dc=GetDC(win);missing.clear();
+    for(auto &face:fonts) {
+        LOGFONTW lf{};lf.lfCharSet=DEFAULT_CHARSET;wcscpy(lf.lfFaceName,face.c_str());
+        bool found=false;EnumFontFamiliesExW(dc,&lf,foundFont,(LPARAM)&found,0);
+        if(!found) missing+=L"  "+face;
+    }
+    ReleaseDC(win,dc);
+    notice=missing.empty()?L"模板字体已检测到。自定义页脚和复杂段落将受到保护。":L"缺少字体，WPS 可能替换显示："+missing;
+    InvalidateRect(win,nullptr,TRUE);
+}
+void menu() {
+    HMENU m=CreatePopupMenu();
+    AppendMenuW(m,MF_STRING,Import,L"载入 JSON 模板…");
+    AppendMenuW(m,MF_STRING,Export,L"导出当前模板…");
+    AppendMenuW(m,MF_STRING,Reset,L"恢复内置模板");
+    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(m,MF_STRING,Help,L"使用说明与版本");
+    RECT rect;GetWindowRect(item(Settings),&rect);
+    auto id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTALIGN,rect.right,rect.bottom,0,win,nullptr);
+    DestroyMenu(m);
+    if(id==Help) {
+        message(L"公文排版助手  1.0.0\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。网格为目标值，分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
+    } else if(id==Reset || id==Import) {
+        auto before=tpl;
+        try {
+            auto next=Json::parse(gw_default_template());
+            if(id==Import) {
+                auto paths=choose(true);if(paths.empty()) return;
+                FILETIME stamp{};auto buf=readFile(paths.front(),stamp,1024*1024);
+                next.merge_patch(Json::parse(buf.begin(),buf.end()));
+                if(!next.at("name").is_string()) throw runtime_error("模板名称无效");
+            }
+            tpl=next;checkFonts();status(L"已应用模板，本次运行有效。");
+        } catch(...) {tpl=before;message(L"模板无效。请导出内置模板，按原结构修改。",true);}
+    } else if(id==Export) {
+        wchar_t path[MAX_PATH]=L"公文模板.json";
+        OPENFILENAMEW of{};of.lStructSize=sizeof(of);of.hwndOwner=win;of.lpstrFile=path;of.nMaxFile=MAX_PATH;
+        of.lpstrFilter=L"JSON (*.json)\0*.json\0";of.lpstrDefExt=L"json";of.Flags=OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST;
+        if(GetSaveFileNameW(&of)) {
+            Handle file{CreateFileW(path,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
+            DWORD size=0;auto text=tpl.dump(2);
+            if(file.h==INVALID_HANDLE_VALUE || !WriteFile(file.h,text.data(),DWORD(text.size()),&size,nullptr) || size!=text.size())
+                message(L"无法创建模板。请使用新文件名并检查目录权限。",true);
+            else status(L"模板已导出。");
+        }
+    }
+}
+void initUI() {
+    auto make=[](int id,const wchar_t *cls,const wchar_t *caption,DWORD style,int x,int y,int w,int h) {
+        auto hwnd=CreateWindowExW(0,cls,caption,WS_CHILD|WS_VISIBLE|style,px(x),px(y),px(w),px(h),win,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);
+        if(!hwnd) throw runtime_error("无法创建窗口控件");
+        SendMessageW(hwnd,WM_SETFONT,(WPARAM)(id==Status?small:normal),TRUE);return hwnd;
+    };
+    auto btn=[&](int id,const wchar_t *s,int x,int y,int width,int height=34) {
+        make(id,L"BUTTON",s,BS_OWNERDRAW|WS_TABSTOP,x,y,width,height);
+    };
+    btn(Settings,L"模板与说明",670,21,128,37);
+    btn(Add,L"＋ 添加文件",672,89,126);
+    btn(Clear,L"清空",589,89,72);
+    btn(Remove,L"移除",507,89,72);
+    btn(Preview,L"识别预览",393,89,104);
+    for(int id:{Queue,Detail}) {
+        bool q=id==Queue;
+        HWND list=make(id,WC_LISTVIEWW,L"",WS_TABSTOP|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS,24,q?135:120,774,q?181:280);
+        ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);
+        ListView_SetTextColor(list,navy);
+        const wchar_t *cols[]={q?L"文档":L"序号",q?L"状态":L"类型",q?L"路径 / 结果":L"段落摘要"};
+        int widths[]={q?255:60,q?126:165,q?365:521};
+        for(int c=0;c<3;c++) {
+            LVCOLUMNW v{};v.mask=LVCF_WIDTH|LVCF_TEXT;v.cx=px(widths[c]);v.pszText=(LPWSTR)cols[c];
+            ListView_InsertColumn(list,c,&v);
+        }
+    }
+    auto role=make(Role,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,144,417,242,300);
+    for(auto &e:choices) ComboBox_AddString(role,e.label);
+    btn(CancelRoles,L"取消",525,479,102,42);btn(SaveRoles,L"确认类型",639,479,159,42);
+    int x=24;
+    for(auto [id,s,w]:initializer_list<tuple<int,const wchar_t*,int>>{
+        {Paragraphs,L"段落与字体",152},{Page,L"纸张与边距",150},{Grid,L"文档网格",140},{Footer,L"奇偶页码",132}}) {
+        make(id,L"BUTTON",s,WS_TABSTOP|BS_AUTOCHECKBOX,x,362,w,30);
+        CheckDlgButton(win,id,BST_CHECKED);x+=w;
+    }
+    btn(Fonts,L"检测字体",689,359,109);
+    make(Status,L"STATIC",L"请添加 DOCX 文件，支持批量排版。",SS_LEFT|SS_NOPREFIX|SS_ENDELLIPSIS,24,484,470,41);
+    btn(Open,L"打开副本",507,479,120,42);btn(Start,L"一键排版",639,479,159,42);
+    checkFonts();switchView(false);
+}
+void command(int id,int code) {
+    if(busy) return;
+    int i=selected(Queue);
+    if(review) {
+        int k=selected(Detail);
+        if(id==Role && code==CBN_SELCHANGE && k>=0) {
+            int j=ComboBox_GetCurSel(item(Role));
+            if(j>=0){edits[roleKey(k)]=choices[j].id;cell(Detail,k,1,choices[j].label);}
+        } else if(id==SaveRoles || id==CancelRoles) {
+            if(id==SaveRoles){
+                jobs[current].roles=edits;jobs[current].status=L"已确认";jobs[current].output.clear();
+                jobs[current].info=L"手动指定 "+to_wstring(edits.size())+L" 段";
+            }
+            lines.clear();refresh(current);status(id==SaveRoles?L"已确认段落类型。":L"已取消本次修改。");
+        }
+        return;
+    }
+    switch(id) {
+        case Add:addFiles(choose(false));break;
+        case Clear:jobs.clear();refresh();status(L"已清空队列，磁盘文件未改动。");break;
+        case Remove:if(i>=0){jobs.erase(jobs.begin()+i);refresh(i);}break;
+        case Preview:preview(i);break;
+        case Start:if(!jobs.empty()) start();break;
+        case Settings:menu();break;
+        case Open:openResult(i);break;
+        case Fonts:checkFonts();message(missing.empty()?L"已检测到全部模板字体。":notice+L"\n\n程序仍会写入指定字体名称。请在使用文档的设备上检查字体。");break;
+    }
+}
+LRESULT CALLBACK procedure(HWND h,UINT msg,WPARAM w,LPARAM l) {
+    try {
+        switch(msg) {
+            case WM_CREATE:win=h;initUI();return 0;
+            case WM_PAINT:draw(h);return 0;
+            case WM_ERASEBKGND:return 1;
+            case WM_DRAWITEM:button((DRAWITEMSTRUCT*)l);return TRUE;
+            case WM_CTLCOLORSTATIC:case WM_CTLCOLORBTN:
+                SetTextColor((HDC)w,navy);SetBkColor((HDC)w,white);return (LRESULT)GetStockObject(WHITE_BRUSH);
+            case WM_COMMAND:command(LOWORD(w),HIWORD(w));return 0;
+            case WM_NOTIFY:{
+                auto n=(NMHDR*)l;
+                if(n->idFrom==Queue && n->code==LVN_ITEMCHANGED) enableActions();
+                if(n->idFrom==Queue && n->code==NM_DBLCLK && !busy) {
+                    int i=selected(Queue);
+                    if(i>=0) {
+                        if(!jobs[i].output.empty()) openResult(i);
+                        else if(jobs[i].status==L"未处理") message(jobs[i].info,true);
+                        else preview(i);
+                    }
+                }
+                if(n->idFrom==Detail && n->code==LVN_ITEMCHANGED && review) {
+                    int i=selected(Detail);
+                    if(i>=0 && i<(int)lines.size()) ComboBox_SetCurSel(item(Role),choiceIndex(i));
+                }
+                break;
+            }
+            case WM_DROPFILES:{
+                auto d=(HDROP)w;vector<wstring> paths;
+                UINT count=DragQueryFileW(d,0xFFFFFFFF,nullptr,0);
+                for(UINT i=0;i<count;i++) {
+                    vector<wchar_t> path(DragQueryFileW(d,i,nullptr,0)+1);
+                    DragQueryFileW(d,i,path.data(),(UINT)path.size());paths.emplace_back(path.data());
+                }
+                DragFinish(d);if(!review&&!busy) addFiles(paths);return 0;
+            }
+            case progress:{
+                unique_ptr<Update> u((Update*)l);auto i=u->index;
+                jobs[i]=std::move(u->job);cell(Queue,i,1,jobs[i].status);cell(Queue,i,2,jobs[i].info);
+                status(L"已处理 "+to_wstring(i+1)+L" / "+to_wstring(jobs.size()));return 0;
+            }
+            case finished:{
+                busy=false;switchView(false);
+                status(L"成功 "+to_wstring(jobs.size()-w)+L" 份，未处理 "+to_wstring(w)+L" 份。"+
+                    (w?L"双击未处理的行查看原因。":L"请用 WPS 核对版式。"));
+                return 0;
+            }
+            case WM_CLOSE:if(busy){message(L"正在保存文档，完成后即可退出。");return 0;}break;
+            case WM_DESTROY:PostQuitMessage(0);return 0;
+        }
+    } catch(const exception &e) {
+        message(wide(e.what()),true);
+        if(msg==WM_CREATE) return -1;
+    }
+    return DefWindowProcW(h,msg,w,l);
+}
+}
+int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR,int show) {
+    INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&controls);
+    HDC dc=GetDC(nullptr);dpi=GetDeviceCaps(dc,LOGPIXELSY);ReleaseDC(nullptr,dc);
+    RECT work{};SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    if(work.right>work.left && work.bottom>work.top)
+        dpi=min({dpi,int((work.right-work.left-30)*96/822),int((work.bottom-work.top-64)*96/542)});
+    dpi=max(72,dpi);
+    auto font=[](int n,int weight){return CreateFontW(-px(n),0,0,0,weight,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei");};
+    normal=font(15,400);small=font(14,400);strong=font(16,600);heading=font(23,700);
+    WNDCLASSW wc{};wc.lpfnWndProc=procedure;wc.hInstance=instance;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+    wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));wc.lpszClassName=L"GongWenMain";
+    if(!RegisterClassW(&wc)) return 1;
+    tpl=Json::parse(gw_default_template());
+    DWORD style=WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN;
+    RECT r=rect(0,0,822,542);AdjustWindowRect(&r,style,FALSE);
+    HWND h=CreateWindowW(wc.lpszClassName,title,style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,instance,nullptr);
+    if(!h)return 1;
+    ShowWindow(h,show);UpdateWindow(h);
+    int argc=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if(argv && argc>1) addFiles(vector<wstring>(argv+1,argv+argc));
+    if(argv) LocalFree(argv);
+    MSG msg{};
+    while(GetMessageW(&msg,nullptr,0,0)>0) {
+        if(msg.message==WM_KEYDOWN && msg.wParam==VK_TAB) {
+            auto next=GetNextDlgTabItem(h,GetFocus(),GetKeyState(VK_SHIFT)<0);
+            if(next) SetFocus(next);
+        } else {TranslateMessage(&msg);DispatchMessageW(&msg);}
+    }
+    for(auto f:{normal,strong,heading,small}) DeleteObject(f);
+    return 0;
+}

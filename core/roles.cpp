@@ -1,0 +1,120 @@
+#include "roles.h"
+#include <algorithm>
+#include <cctype>
+
+namespace gw {
+using std::string;
+static bool starts(const string &s,const string &p) {return s.compare(0,p.size(),p)==0;}
+static bool ends(const string &s,const string &p) {return s.size()>=p.size() && s.compare(s.size()-p.size(),p.size(),p)==0;}
+static bool anyPrefix(const string &s,std::initializer_list<const char*> list) {
+    for(auto p:list) if(starts(s,p)) return true;
+    return false;
+}
+int chars(const string &s) {
+    return int(std::count_if(s.begin(),s.end(),[](unsigned char c){return (c&192)!=128;}));
+}
+string trim(string s) {
+    size_t i=0, j=s.size();
+    while(i<j) {
+        if(std::isspace((unsigned char)s[i])) ++i;
+        else if(!s.compare(i,3,"　")) i+=3;
+        else break;
+    }
+    while(i<j) {
+        if(std::isspace((unsigned char)s[j-1])) --j;
+        else if(j-i>=3 && !s.compare(j-3,3,"　")) j-=3;
+        else break;
+    }
+    return s.substr(i,j-i);
+}
+bool validRole(const string &s) {
+    for(auto p:{"keep","title","body","heading1","heading2","heading3","heading4",
+                "recipient","attachment","date","signature","mark","issuer","number","signer"})
+        if(s==p) return true;
+    return false;
+}
+static size_t digits(const string &s,size_t i,bool chinese) {
+    const string set=chinese?"一二三四五六七八九十百千万〇零两":"０１２３４５６７８９";
+    while(i<s.size()) {
+        if(!chinese && s[i]>='0' && s[i]<='9') ++i;
+        else if(i+3<=s.size() && set.find(s.substr(i,3))!=string::npos) i+=3;
+        else break;
+    }
+    return i;
+}
+static bool isDate(const string &s) {
+    if(chars(s)>16 || !ends(s,"日")) return false;
+    for(bool cn:{false,true}) {
+        size_t i=0;
+        for(auto unit:{"年","月","日"}) {
+            auto j=digits(s,i,cn);
+            if(i==j || (i==0 && chars(s.substr(0,j))!=4) || s.compare(j,3,unit)!=0) break;
+            i=j+3;
+            if(i==s.size()) return true;
+        }
+    }
+    return false;
+}
+static string heading(const string &s) {
+    size_t start=starts(s,"（")?3:starts(s,"(")?1:0;
+    for(bool cn:{true,false}) {
+        auto j=digits(s,start,cn);
+        if(j==start || j>=s.size() || chars(s.substr(start,j-start))>3) continue;
+        string tail=s.substr(j);
+        if(start && anyPrefix(tail,{"）",")"})) return cn?"heading2":"heading4";
+        if(start) continue;
+        if(starts(tail,"、")) return cn?"heading1":"heading3";
+        if(!cn && anyPrefix(tail,{".","．"})) {
+            auto i=starts(tail,".")?1u:3u;
+            if(digits(tail,i,false)==i) return "heading3";
+        }
+    }
+    return "";
+}
+static bool shortLabel(const string &s) {
+    if(chars(s)>64) return false;
+    for(auto c:{"。","；","！","？","：",":","，","\n"}) if(s.find(c)!=string::npos) return false;
+    return true;
+}
+void classify(std::vector<Line> &lines) {
+    bool preamble=true, intro=true, title=false, hasNumber=false;
+    int previous=-1;
+    for(size_t i=0;i<lines.size();i++) {
+        auto &line=lines[i];
+        if(line.role=="keep") continue;
+        const auto &s=line.text;
+        auto &r=line.role;
+        if(s.empty()) {r="keep";continue;}
+        if(preamble && ((s.size()==6 && digits(s,0,false)==6) ||
+            anyPrefix(s,{"绝密","机密","秘密★","秘密▲"}) || s=="秘密" || s=="特急" || s=="加急" || s=="平急"))
+            r="mark";
+        else if(preamble && ends(s,"文件") && shortLabel(s) && s.find("关于")==string::npos)
+            r="issuer";
+        else if(preamble && s.find("签发人")!=string::npos && chars(s)<55) {r="signer";hasNumber=true;}
+        else if(preamble && ends(s,"号") && (s.find("〔")!=string::npos || s.find("[")!=string::npos))
+            {r="number";hasNumber=true;}
+        else {
+            preamble=false;
+            auto style=line.style;
+            for(auto &c:style) if(c>='A' && c<='Z') c+=32;
+            if(isDate(s)) {
+                r="date";
+                if(previous>=0) {
+                    auto &prev=lines[previous];
+                    if(prev.role=="body" && chars(prev.text)<=32 && shortLabel(prev.text)) prev.role="signature";
+                }
+            } else if(anyPrefix(s,{"附件：","附件:","附件说明：","附件说明:"})) r="attachment";
+            else if(intro && (ends(s,"：") || ends(s,":")) && chars(s)<=80) r="recipient";
+            else if(auto level=heading(s);!level.empty()) r=level;
+            else if(style=="title" || style=="标题") r="title";
+            else if(!title && intro && shortLabel(s) && (hasNumber || !starts(style,"heading") || style=="heading1"))
+                r="title";
+            else if(style.size()==8 && starts(style,"heading") && style.back()>='1' && style.back()<='4') r=style;
+            else r="body";
+            if(r=="title") title=true;
+            else intro=false;
+        }
+        previous=int(i);
+    }
+}
+}
