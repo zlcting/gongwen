@@ -1,9 +1,16 @@
 .build/
 build/
-dist/
+/dist/*
 .DS_Store
 __pycache__/
 /fonts/
 *.[tT][tT][fF]
 *.[oO][tT][fF]
 *.[tT][tT][cC]
+
+# Only the three fonts for the default template are tracked in dist.
+!/dist/fonts/
+/dist/fonts/*
+!/dist/fonts/仿宋_GB2312.ttf
+!/dist/fonts/楷体_GB2312.ttf
+!/dist/fonts/方正小标宋简体.ttf
