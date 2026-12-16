@@ -3,6 +3,7 @@
 #include "roles.h"
 #include "package.h"
 #include "template.h"
+#include "layout.h"
 #include "json.hpp"
 #include <algorithm>
 #include <cmath>
@@ -63,7 +64,7 @@ static void clearWhiteFill(Node pr) {
     if(shd && !shd.attribute("w:themeFill") && !strcmp(shd.attribute("w:val").value(),"clear") &&
        !strcmp(shd.attribute("w:fill").value(),"FFFFFF")) pr.remove_child(shd);
 }
-static void font(Node pr,const string &cn,const string &latin,int halfPt,bool grid=false) {
+static void font(Node pr,const string &cn,const string &latin,int halfPt,bool grid=false,int tracking=0) {
     Node f=child(pr,"w:rFonts");
     for(auto k:{"w:asciiTheme","w:eastAsiaTheme","w:hAnsiTheme","w:cstheme"}) f.remove_attribute(k);
     set(f,"w:ascii",latin); set(f,"w:hAnsi",latin); set(f,"w:eastAsia",cn);
@@ -73,17 +74,18 @@ static void font(Node pr,const string &cn,const string &latin,int halfPt,bool gr
     // Paragraph snapToGrid only controls line pitch. Runs independently opt
     // into character pitch, even when an input section already has a grid.
     val(pr,"w:snapToGrid",grid?1:0);
-    val(pr,"w:spacing",0);
+    val(pr,"w:spacing",tracking);
     val(pr,"w:w",100);
     val(pr,"w:kern",0);
     pr.remove_child("w:fitText");
     clearWhiteFill(pr);
 }
-static void indent(Node pr,int first,int left,int right,int pt) {
+static void indent(Node pr,int first,int left,int right,int halfPt) {
     auto ind=child(pr,"w:ind");
     for(auto k:{"w:hanging","w:hangingChars","w:start","w:end","w:startChars","w:endChars"}) ind.remove_attribute(k);
     set(ind,"w:leftChars",left); set(ind,"w:rightChars",right); set(ind,"w:firstLineChars",first);
-    set(ind,"w:left",left*pt/5); set(ind,"w:right",right*pt/5); set(ind,"w:firstLine",first*pt/5);
+    auto twips=[&](int units){return int(std::round(units*halfPt/10.));};
+    set(ind,"w:left",twips(left)); set(ind,"w:right",twips(right)); set(ind,"w:firstLine",twips(first));
 }
 static string runText(Node run) {
     string s;
@@ -121,8 +123,9 @@ static bool western(const string &s,size_t i) {
 }
 static void formatRuns(Node p,const string &cn,const string &latin,const string &signer,
                        int size,bool grid,size_t &splits,size_t inlineEnd,
-                       const Json &heading2) {
+                       const Json &heading2,int tracking) {
     const string prefix=inlineEnd?heading2.at("font").get<string>():"";
+    const int prefixSpacing=inlineEnd?trackingTwips(heading2):0;
     const int prefixSize=inlineEnd?num(heading2,"size",2):0;
     string text;
     for(auto r:p.children("w:r")) for(auto n:r.children()) {
@@ -166,7 +169,8 @@ static void formatRuns(Node p,const string &cn,const string &latin,const string 
                         out.append_copy(r.child("w:rPr"));
                     }
                     const auto &face=(kind&4)?prefix:(kind&2)?signer:cn;
-                    font(props(out,"w:rPr"),face,(kind&1)?latin:face,(kind&4)?prefixSize:size,grid && !(kind&4));
+                    font(props(out,"w:rPr"),face,(kind&1)?latin:face,(kind&4)?prefixSize:size,grid && !(kind&4),
+                         (kind&4)?prefixSpacing:tracking);
                     current=kind;
                 }
                 Node part=first?n:out.append_child("w:t");
@@ -180,7 +184,7 @@ static void formatRuns(Node p,const string &cn,const string &latin,const string 
             }
             n=after;
         }
-        if(current==-1) font(props(r,"w:rPr"),cn,latin,size,grid);
+        if(current==-1) font(props(r,"w:rPr"),cn,latin,size,grid,tracking);
         r=next;
     }
 }
@@ -193,7 +197,12 @@ static void formatParagraph(Node p,const Line &l,const Json &t,int dateWidth,boo
     bool block=role=="chapterNumber" || role=="chapter" || role=="subtitle";
     const auto &spec=(title || heading)?t.at(role):role=="chapter"?t.at("heading1"):
                      role=="chapterNumber"?t.at("heading2"):b;
-    int size=num(spec,"size",2), line=num(title?spec:b,"line_spacing",20);
+    const bool ordinary=role=="body" || mixed;
+    const bool styled=ordinary || title || heading;
+    const auto &closing=t.at("closing");
+    int size=num(spec,"size",2), line=num(title || (heading && !spec.at("follow_body").get<bool>())?spec:b,"line_spacing",20);
+    bool useGrid=grid && ordinary;
+    int tracking=styled && !useGrid?trackingTwips(spec):0;
     auto cn=spec.at("font").get<string>(), latin=t.at("latin").at("font").get<string>();
     if(role=="mark") cn=t.at("mark").at("font").get<string>();
     Node pr=props(p,"w:pPr");
@@ -209,25 +218,31 @@ static void formatParagraph(Node p,const Line &l,const Json &t,int dateWidth,boo
     auto sp=child(pr,"w:spacing");
     for(auto k:{"w:beforeLines","w:afterLines","w:beforeAutospacing","w:afterAutospacing"}) sp.remove_attribute(k);
     set(sp,"w:lineRule","exact"); set(sp,"w:line",line);
-    set(sp,"w:before",gap?(role=="signature"?3*line:(role=="attachment" || role=="recipient")?line:0):0); set(sp,"w:after",0);
+    int before=styled?num(spec,"space_before",20):0;
+    if(gap) {
+        if(role=="signature") before=num(closing,"signature_lines",line);
+        if(role=="attachment") before=num(closing,"attachment_lines",line);
+        if(role=="recipient") before=num(closing,"recipient_lines",line);
+    }
+    set(sp,"w:before",before);set(sp,"w:after",styled?num(spec,"space_after",20):0);
+    if(styled) val(pr,"w:contextualSpacing",0);
     bool numbered=pr.child("w:numPr");
     int first=(role=="body" || mixed || heading || role=="attachment")?num(b,"first_line_indent_chars",100,12):0;
     if((role=="body" || mixed || heading) && !numbered) clearLeadingSpaces(p);
     else first=std::max(0,first-l.leadingIndent);
     int left=0,right=0;
-    string align=title?spec.at("alignment").get<string>():"both";
-    if(role=="mark" || role=="recipient" || role=="attachment" || heading) align="left";
+    string align=styled?spec.at("alignment").get<string>():"both";
+    if(role=="mark" || role=="recipient" || role=="attachment") align="left";
     if(role=="number" || block) align="center";
-    if(role=="signer"){align="right";right=100;}
+    if(role=="signer"){align="right";right=num(closing,"signer_inset_chars",100);}
     if(role=="signature" || role=="date") {
-        align="right"; right=400;
-        if(role=="signature") right=std::max(0,400+(dateWidth-chars(l.text))*50);
+        align="right"; right=num(closing,"date_inset_chars",100);
+        if(role=="signature") right=std::max(0,right+(dateWidth-chars(l.text))*50);
     }
-    if(!numbered) indent(pr,first,left,right,size/2);
+    if(!numbered) indent(pr,first,left,right,size);
     set(child(pr,"w:jc"),"w:val",align);
-    bool useGrid=grid && (role=="body" || mixed);
-    font(child(pr,"w:rPr"),cn,latin,size,useGrid);
-    formatRuns(p,cn,latin,role=="signer"?t.at("signer_name").at("font").get<string>():"",size,useGrid,splits,mixed?l.inlineEnd:0,t.at("heading2"));
+    font(child(pr,"w:rPr"),cn,latin,size,useGrid,tracking);
+    formatRuns(p,cn,latin,role=="signer"?t.at("signer_name").at("font").get<string>():"",size,useGrid,splits,mixed?l.inlineEnd:0,t.at("heading2"),tracking);
 }
 static std::set<string> webStyles(Package &pkg) {
     std::set<string> ids;
@@ -277,7 +292,7 @@ static void footerXml(Package &pkg,const string &path,const Json &t,bool even) {
     string align=t.at(even?"even":"odd").get<string>(), face=t.at("font").get<string>();
     set(child(pr,"w:jc"),"w:val",align);
     int inset=num(t,"inset_chars",100,10),sz=num(t,"size",2),dash=num(t,"dash_size",2);
-    indent(pr,0,align=="left"?inset:0,align=="right"?inset:0,dash/2);
+    indent(pr,0,align=="left"?inset:0,align=="right"?inset:0,dash);
     val(pr,"w:snapToGrid",0);
     auto spacing=child(pr,"w:spacing");
     set(spacing,"w:after",0);set(spacing,"w:before",0);
@@ -520,16 +535,8 @@ static size_t inlineBoundary(Node p) {
 static void process(Package &pkg,const Json &options,Json &report,gw_result *result) {
     auto t=Json::parse(kDefault);
     if(options.contains("template")) t.merge_patch(options.at("template"));
-    check(t.at("page").at("paper")=="A4","当前仅支持 A4 纸张");
-    check(num(t.at("page"),"lines")>0 && num(t.at("page"),"characters")>0,"模板的网格行列数必须大于零");
-    for(auto key:fonts::slots) {
-        auto face=t.at(key).at("font").get<string>();
-        check(!face.empty() && face.find(char(0))==string::npos && chars(face)<32 && face.find_first_of("\t\r\n")==string::npos,"模板字体名称不正确");
-        if(strcmp(key,"latin") && strcmp(key,"mark") && strcmp(key,"signer_name")) check(num(t.at(key),"size",2)>=2,"字号小于 1 磅");
-    }
-    for(auto key:{"title","body"}) check(num(t.at(key),"line_spacing",20)>=20,"行距必须大于或等于 1 磅");
-    for(auto a:{t.at("title").at("alignment"),t.at("page_number").at("odd"),t.at("page_number").at("even")})
-        check(a=="center" || a=="left" || a=="right","模板对齐方式无效");
+    validateLayout(t);
+    const auto &defaults=t.at("options");
     Xml xml,cfg;
     parse(xml,pkg.read(doc));
     auto root=xml.child("w:document"),body=root.child("w:body");
@@ -545,7 +552,7 @@ static void process(Package &pkg,const Json &options,Json &report,gw_result *res
     vector<Line> lines;
     auto &warnings=report["warnings"]=Json::array();
     bool inspect=options.value("inspect",false);
-    bool apply=options.value("paragraphs",true);
+    bool apply=options.value("paragraphs",defaults.at("paragraphs").get<bool>());
     size_t separated=0;
     if(apply) for(auto p:body.children("w:p")) separateHeadings(p,separated);
     int protectedCount=0;
@@ -584,7 +591,7 @@ static void process(Package &pkg,const Json &options,Json &report,gw_result *res
         }
     }
     if(inspect) return;
-    bool page=options.value("page",true), grid=options.value("grid",false);
+    bool page=options.value("page",defaults.at("page").get<bool>()), grid=options.value("grid",defaults.at("grid").get<bool>());
     auto web=apply?webStyles(pkg):std::set<string>{};
     if(apply) for(size_t i=0;i<lines.size();i++) {
         auto &l=lines[i];
@@ -605,7 +612,7 @@ static void process(Package &pkg,const Json &options,Json &report,gw_result *res
     sections.push_back(last);
     if(page || grid) for(auto sec:sections) pageSetup(sec,t,page,grid);
     report["paragraphs"]=formatted;
-    report["footer"]=options.value("footer",true) && footer(pkg,root,sections,t,cfg,warnings);
+    report["footer"]=options.value("footer",defaults.at("footer").get<bool>()) && footer(pkg,root,sections,t,cfg,warnings);
     pkg.put(doc,root);
     result->data=pkg.finish(result->size);
 }

@@ -1,5 +1,6 @@
 #include "gongwen.h"
 #include "fonts.h"
+#include "settings.h"
 #include "json.hpp"
 #include <windows.h>
 #include <windowsx.h>
@@ -16,10 +17,10 @@
 using namespace std;
 using Json=nlohmann::json;
 namespace {
-constexpr wchar_t title[]=L"公文排版助手 1.1.3";
+constexpr wchar_t title[]=L"公文排版助手 1.2.0";
 constexpr UINT progress=WM_APP+1,finished=WM_APP+2;
 enum Id {Add=10,Clear,Preview,Remove,Start,Settings,Open,SaveRoles,CancelRoles,Role,
-         Paragraphs,Page,Grid,Footer,Queue,Detail,Status,Fonts,FontList,Folder,Rescan,TempLoad,Install,Back,Replace,UseDefault,Import=51,Export,Reset,Help};
+         Paragraphs,Page,Grid,Footer,Queue,Detail,Status,Fonts,FontList,Folder,Rescan,TempLoad,Install,Back,Replace,UseDefault,Profile,Help};
 constexpr COLORREF navy=RGB(20,51,85),blue=RGB(19,93,168),muted=RGB(86,104,128),white=RGB(255,255,255);
 HWND win;
 HFONT normal,strong,heading,small;
@@ -40,6 +41,8 @@ struct Job {
 vector<Job> jobs;
 int current=-1;
 Json tpl,lines,edits;
+settings::Store store;
+vector<wstring> profileNames;
 struct Choice {const char *id; const wchar_t *label;};
 const Choice choices[]={{"title",L"主标题"},{"subtitle",L"副标题 / 引言"},
     {"chapterNumber",L"章节编号"},{"chapter",L"章节标题"},{"recipient",L"主送机关"},{"body",L"正文"},
@@ -81,7 +84,13 @@ void draw(HWND h) {
         label(dc,rect(24,427,774,25),L"临时加载期间请保持程序开启。永久安装需要管理员权限。若字体未显示，请重启 WPS。",small,muted);
     } else if(!review){
         label(dc,rect(24,90,370,34),L"文档队列   "+to_wstring(jobs.size()),strong,navy);
-        label(dc,rect(24,329,772,28),L"排版模板    "+wide(tpl.value("name","")),strong,navy);
+        label(dc,rect(24,325,94,32),L"排版模板",strong,navy);
+        auto &body=tpl.at("body");
+        wchar_t summary[96],tracking[32];
+        swprintf(tracking,32,L"字距 %+g 磅",body.at("char_spacing").get<double>());
+        swprintf(summary,96,L"正文 %g 磅    行距 %g 磅    %ls",body.at("size").get<double>(),
+            body.at("line_spacing").get<double>(),tpl.at("options").at("grid").get<bool>()?L"网格字距":body.at("char_spacing")==0?L"标准字距":tracking);
+        label(dc,rect(453,325,345,32),summary,small,muted,DT_RIGHT);
         label(dc,rect(24,401,770,25),notice,small,missing.empty()?muted:RGB(158,88,13));
         label(dc,rect(24,428,772,24),L"输出到原目录，文件名追加“_已排版”。重名自动编号，双击已完成的行可打开副本。",small,muted);
         if(jobs.empty()) {
@@ -119,7 +128,7 @@ void selectRow(int id,int i) {
 }
 void enableActions(){
     int i=selected(Queue);
-    for(int id:{Add,Clear,Settings,Fonts,Paragraphs,Grid,Page,Footer}) EnableWindow(item(id),!busy);
+    for(int id:{Add,Clear,Settings,Profile,Help,Fonts,Paragraphs,Grid,Page,Footer}) EnableWindow(item(id),!busy);
     EnableWindow(item(Start),!busy&&!jobs.empty());
     EnableWindow(item(Remove),!busy&&i>=0);
     EnableWindow(item(Preview),!busy&&i>=0);
@@ -128,7 +137,7 @@ void enableActions(){
 void switchView(bool edit,bool fonts=false) {
     managing=fonts;
     review=edit;
-    for(int id:{Add,Clear,Preview,Remove,Start,Settings,Open,Fonts,Paragraphs,Page,Grid,Footer})
+    for(int id:{Add,Clear,Preview,Remove,Start,Settings,Profile,Help,Open,Fonts,Paragraphs,Page,Grid,Footer})
         ShowWindow(item(id),edit||fonts?SW_HIDE:SW_SHOW);
     for(int id:{FontList,Folder,UseDefault,Rescan,Replace,TempLoad,Install,Back})
         ShowWindow(item(id),fonts?SW_SHOW:SW_HIDE);
@@ -159,12 +168,12 @@ void addFiles(const vector<wstring> &paths) {
     refresh(start);
     status(bad?L"已跳过非 DOCX 或临时文件，请用 WPS 另存为 DOCX。":L"选中一份文档可预览段落类型。");
 }
-vector<wstring> choose(bool config) {
+vector<wstring> choose() {
     vector<wchar_t> buf(65536);
     OPENFILENAMEW of{};of.lStructSize=sizeof(of);of.hwndOwner=win;
-    of.lpstrFilter=config?L"排版模板 (*.json)\0*.json\0":L"Word 文档 (*.docx)\0*.docx\0";
+    of.lpstrFilter=L"Word 文档 (*.docx)\0*.docx\0";
     of.lpstrFile=buf.data();of.nMaxFile=buf.size();
-    of.Flags=OFN_FILEMUSTEXIST|OFN_EXPLORER|OFN_NOCHANGEDIR|(config?0:OFN_ALLOWMULTISELECT);
+    of.Flags=OFN_FILEMUSTEXIST|OFN_EXPLORER|OFN_NOCHANGEDIR|OFN_ALLOWMULTISELECT;
     if(!GetOpenFileNameW(&of)) return {};
     wstring first=buf.data();
     wchar_t *p=buf.data()+first.size()+1;
@@ -389,42 +398,42 @@ void finishInstall() {
     showFonts(code==ERROR_CANCELLED?L"已取消安装。":code?L"部分字体安装失败。请核对列表并检查权限、文件和同名字体。":
         L"已完成安装并重新检测。如未显示，请重启 WPS。");
 }
-void menu() {
-    HMENU m=CreatePopupMenu();
-    AppendMenuW(m,MF_STRING,Import,L"载入 JSON 模板…");
-    AppendMenuW(m,MF_STRING,Export,L"导出当前模板…");
-    AppendMenuW(m,MF_STRING,Reset,L"恢复内置模板");
-    AppendMenuW(m,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(m,MF_STRING,Help,L"使用说明与版本");
-    RECT rect;GetWindowRect(item(Settings),&rect);
-    auto id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTALIGN,rect.right,rect.bottom,0,win,nullptr);
-    DestroyMenu(m);
-    if(id==Help) {
-        message(L"公文排版助手  1.1.3\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。正文段首缩进空格转为首行缩进两字符，使用标准字距。页码默认居中。排版文字不加粗。二级标题与正文同段时，可在预览中选择“二级标题＋正文”。勾选文档网格后，正文按模板目标字数调整。分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
-    } else if(id==Reset || id==Import) {
-        auto before=tpl;
-        try {
-            auto next=Json::parse(gw_default_template());
-            if(id==Import) {
-                auto paths=choose(true);if(paths.empty()) return;
-                FILETIME stamp{};auto buf=readFile(paths.front(),stamp,1024*1024);
-                next.merge_patch(Json::parse(buf.begin(),buf.end()));
-                if(!next.at("name").is_string()) throw runtime_error("模板名称无效");
-            }
-            tpl=next;checkFonts();status(L"已应用模板，本次运行有效。");
-        } catch(...) {tpl=before;message(L"模板无效。请导出内置模板，按原结构修改。",true);}
-    } else if(id==Export) {
-        wchar_t path[MAX_PATH]=L"公文模板.json";
-        OPENFILENAMEW of{};of.lStructSize=sizeof(of);of.hwndOwner=win;of.lpstrFile=path;of.nMaxFile=MAX_PATH;
-        of.lpstrFilter=L"JSON (*.json)\0*.json\0";of.lpstrDefExt=L"json";of.Flags=OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST;
-        if(GetSaveFileNameW(&of)) {
-            Handle file{CreateFileW(path,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr)};
-            DWORD size=0;auto text=tpl.dump(2);
-            if(file.h==INVALID_HANDLE_VALUE || !WriteFile(file.h,text.data(),DWORD(text.size()),&size,nullptr) || size!=text.size())
-                message(L"无法创建模板。请使用新文件名并检查目录权限。",true);
-            else status(L"模板已导出。");
-        }
+void syncTemplate(){
+    auto list=item(Profile);
+    profileNames=store.names();
+    auto currentName=wide(tpl.at("name"));
+    if(find(profileNames.begin(),profileNames.end(),currentName)==profileNames.end())profileNames.push_back(currentName);
+    ComboBox_ResetContent(list);
+    for(size_t i=0;i<profileNames.size();i++){
+        ComboBox_AddString(list,profileNames[i].c_str());
+        if(profileNames[i]==currentName)ComboBox_SetCurSel(list,i);
     }
+    for(auto [id,k]:initializer_list<pair<int,const char*>>{{Paragraphs,"paragraphs"},{Page,"page"},{Grid,"grid"},{Footer,"footer"}})
+        CheckDlgButton(win,id,tpl.at("options").at(k).get<bool>()?BST_CHECKED:BST_UNCHECKED);
+    checkFonts();
+}
+void changeProfile(){
+    int i=ComboBox_GetCurSel(item(Profile));
+    if(i<0 || i>=int(profileNames.size()) || profileNames[i]==wide(tpl.at("name")))return;
+    try{
+        auto next=store.load(profileNames[i]);
+        store.select(next);
+        tpl=std::move(next);syncTemplate();status(L"已切换模板，下次启动自动使用。");
+    }catch(...){syncTemplate();throw;}
+}
+void quickChange(int id){
+    auto next=tpl;
+    auto key=id==Grid?"grid":id==Footer?"footer":id==Paragraphs?"paragraphs":"page";
+    next["options"][key]=IsDlgButtonChecked(win,id)==BST_CHECKED;
+    try{store.save(next,true);status(L"已记住当前模板的排版选项。");}
+    catch(const exception &e){status(L"选项仅本次有效。"+wide(e.what()));}
+    tpl=std::move(next);InvalidateRect(win,nullptr,FALSE);
+}
+void help(){
+    message(L"公文排版助手 1.2.0\n\n拖入 DOCX，核对「识别预览」，点击「一键排版」另存副本。\n"
+        L"默认正文三号、固定行距 30 磅、标准字距，主标题 35 磅。网格开启时正文手动字距暂停使用。\n\n"
+        L"在「排版设置」内编辑模板。修改名称即可另存，确认保存后下次自动使用。实际分页以 WPS 打印预览为准。\n\n"
+        L"配置目录  "+store.directory+L"\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可见 licenses.txt。");
 }
 void initUI() {
     auto make=[](int id,const wchar_t *cls,const wchar_t *caption,DWORD style,int x,int y,int w,int h) {
@@ -435,7 +444,9 @@ void initUI() {
     auto btn=[&](int id,const wchar_t *s,int x,int y,int width,int height=34) {
         make(id,L"BUTTON",s,BS_OWNERDRAW|WS_TABSTOP,x,y,width,height);
     };
-    btn(Settings,L"模板与说明",670,21,128,37);
+    btn(Help,L"说明",583,21,74,37);
+    btn(Settings,L"排版设置",670,21,128,37);
+    make(Profile,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,121,329,327,255);
     btn(Add,L"＋ 添加文件",672,89,126);
     btn(Clear,L"清空",589,89,72);
     btn(Remove,L"移除",507,89,72);
@@ -481,7 +492,8 @@ void initUI() {
     fontDir=fontui::defaultDirectory();
     make(Status,L"STATIC",L"请添加 DOCX 文件，支持批量排版。",SS_LEFT|SS_NOPREFIX|SS_ENDELLIPSIS,24,484,470,41);
     btn(Open,L"打开副本",507,479,120,42);btn(Start,L"一键排版",639,479,159,42);
-    checkFonts();switchView(false);
+    syncTemplate();switchView(false);
+    if(!store.warning.empty())status(store.warning);
 }
 void command(int id,int code) {
     if(busy) return;
@@ -502,12 +514,17 @@ void command(int id,int code) {
         return;
     }
     switch(id) {
-        case Add:addFiles(choose(false));break;
+        case Add:addFiles(choose());break;
         case Clear:jobs.clear();refresh();status(L"已清空队列，磁盘文件未改动。");break;
         case Remove:if(i>=0){jobs.erase(jobs.begin()+i);refresh(i);}break;
         case Preview:preview(i);break;
         case Start:if(!jobs.empty()) start();break;
-        case Settings:menu();break;
+        case Settings:
+            if(settings::edit(win,dpi,store,tpl)){syncTemplate();status(L"排版设置已保存并应用。");}
+            break;
+        case Help:help();break;
+        case Profile:if(code==CBN_SELCHANGE)changeProfile();break;
+        case Paragraphs:case Page:case Grid:case Footer:if(code==BN_CLICKED)quickChange(id);break;
         case Open:openResult(i);break;
         case Fonts:showFonts();SetFocus(item(FontList));break;
     }
@@ -591,7 +608,7 @@ int WINAPI WinMain(HINSTANCE instance,HINSTANCE,LPSTR,int show) {
     WNDCLASSW wc{};wc.lpfnWndProc=procedure;wc.hInstance=instance;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));wc.lpszClassName=L"GongWenMain";
     if(!RegisterClassW(&wc)) return 1;
-    tpl=Json::parse(gw_default_template());
+    store.init();tpl=store.restore();
     DWORD style=WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN;
     RECT r=rect(0,0,822,542);AdjustWindowRect(&r,style,FALSE);
     HWND h=CreateWindowW(wc.lpszClassName,title,style,CW_USEDEFAULT,CW_USEDEFAULT,r.right-r.left,r.bottom-r.top,nullptr,nullptr,instance,nullptr);

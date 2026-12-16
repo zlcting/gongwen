@@ -56,7 +56,7 @@ class Format(unittest.TestCase):
         self.assertIsNone(node(sect,'w:docGrid'))
         self.assertEqual(get(node(self.body[0],'w:r/w:rPr/w:sz'),'val'),'44')
         self.assertEqual(get(node(self.body[2],'w:pPr/w:spacing'),'before'),'0')
-        self.assertEqual(get(node(self.body[2],'w:pPr/w:spacing'),'line'),'560')
+        self.assertEqual(get(node(self.body[2],'w:pPr/w:spacing'),'line'),'600')
         self.assertEqual(get(node(self.body[2],'w:pPr/w:ind'),'firstLineChars'),'200')
         self.assertEqual(get(node(self.body[1],'w:pPr/w:ind'),'firstLineChars'),'0')
         refs={n.get('Id'):n.get('Target') for n in xml(self.parts['word/_rels/document.xml.rels'])}
@@ -70,6 +70,16 @@ class Format(unittest.TestCase):
             self.assertEqual([get(node(r,'w:rPr/w:sz'),'val') for r in runs],['28','21','21','21','21','21','28'])
             self.assertEqual(get(node(runs[4],'w:rPr/w:rFonts'),'ascii'),'宋体')
         self.assertIsNone(node(xml(self.parts['word/settings.xml']),'w:evenAndOddHeaders'))
+    def test_line_spacing_override(self):
+        self.fixture()
+        for options, expected in [({}, '600'), ({'template':{'body':{'line_spacing':28}}}, '560')]:
+            self.dst=self.src.with_name(expected+'.docx')
+            self.call(options)
+            for i, spacing in [(0,'700'), (2,expected)]:
+                prop=node(self.body[i],'w:pPr/w:spacing')
+                self.assertEqual(get(prop,'lineRule'),'exact')
+                self.assertEqual(get(prop,'line'),spacing)
+
     def test_structure(self):
         a=['000123','秘密★5年','加急','示例机关文件','示发〔2026〕5号','关于报送年度总结的通知','各单位：',
            '一、说明','（二）安排','1.内容','（1）要求','2.53 万人参加。','附件：目录','示例机关','2026年12月14日']
@@ -78,8 +88,8 @@ class Format(unittest.TestCase):
         self.assertEqual(roles,'mark mark mark issuer number title recipient heading1 heading2 heading3 heading4 body attachment signature date'.split())
         self.call()
         self.assertEqual(text(self.body),''.join(a))
-        self.assertEqual(get(node(self.body[12],'w:pPr/w:spacing'),'before'),'560')
-        self.assertEqual(get(node(self.body[13],'w:pPr/w:spacing'),'before'),'1680')
+        self.assertEqual(get(node(self.body[12],'w:pPr/w:spacing'),'before'),'600')
+        self.assertEqual(get(node(self.body[13],'w:pPr/w:spacing'),'before'),'1800')
         self.assertEqual(get(node(self.body[14],'w:pPr/w:ind'),'rightChars'),'400')
     def test_preserve_media(self):
         table='<w:tbl><w:tr><w:tc>'+para('保持原样')+'</w:tc></w:tr></w:tbl>'
@@ -323,6 +333,61 @@ class Format(unittest.TestCase):
                      '<w:r><w:t> 这是正文。</w:t></w:r></w:p>')
         self.call()
         self.assertEqual(get(node(self.body[1][-1],'w:rPr/w:rFonts'),'eastAsia'),'仿宋_GB2312')
+    def test_layout_custom(self):
+        self.fixture(''.join(map(para,['通知','一、安排','（一）活动。分组1。','参加活动。','二、要求'])))
+        tpl={'body':{'alignment':'left','line_spacing':32,'space_before':1.5,'space_after':3,
+                     'char_spacing':-0.5,'first_line_indent_chars':1.5,'size':15.5},
+             'title':{'line_spacing':39,'space_before':4,'space_after':5,'char_spacing':1},
+             'heading1':{'line_spacing':34,'follow_body':False,'alignment':'center','space_after':6},
+             'heading2':{'char_spacing':1.5,'line_spacing':42,'follow_body':False},
+             'page':{'left_cm':3,'bottom_cm':2},'options':{'footer':False}}
+        report=self.call({'template':tpl})
+        self.assertFalse(report['footer'])
+        for i,sp in enumerate([(780,80,100),(680,0,120),(640,30,60),(640,30,60),(680,0,120)]):
+            prop=node(self.body[i],'w:pPr/w:spacing')
+            self.assertEqual(tuple(int(get(prop,k)) for k in ['line','before','after']),sp)
+        self.assertEqual(get(node(self.body[0],'w:r/w:rPr/w:spacing'),'val'),'20')
+        self.assertEqual(get(node(self.body[1],'w:pPr/w:jc'),'val'),'center')
+        self.assertEqual(get(node(self.body[2],'w:pPr/w:jc'),'val'),'left')
+        self.assertEqual([get(node(r,'w:rPr/w:spacing'),'val') for r in self.body[2].findall('w:r',ns)],['30','-10','-10','-10'])
+        self.assertEqual(get(node(self.body[3],'w:pPr/w:ind'),'firstLineChars'),'150')
+        self.assertEqual(get(node(self.body[3],'w:pPr/w:ind'),'firstLine'),'465')
+        m=node(self.body,'w:sectPr/w:pgMar')
+        self.assertEqual([get(m,k) for k in ['left','bottom']],['1701','1134'])
+    def test_tracking_and_grid(self):
+        self.fixture(para('标题')+para('一、标题')+para('正文 ABC 2026。'))
+        template={'options':{'grid':True,'footer':False},'body':{'line_spacing':31,'char_spacing':1.25}}
+        for grid,expected in [(True,'0'),(False,'25')]:
+            self.dst=self.src.with_name(expected+'.docx')
+            self.call({'template':template,**({} if grid else {'grid':False})})
+            self.assertEqual(get(node(self.body[1],'w:pPr/w:spacing'),'line'),'620')
+            self.assertEqual(node(self.body,'w:sectPr/w:docGrid') is not None,grid)
+            for pr in self.body[2].findall('.//w:rPr',ns):
+                self.assertEqual(get(node(pr,'w:spacing'),'val'),expected)
+                self.assertEqual(get(node(pr,'w:snapToGrid'),'val'),str(int(grid)))
+    def test_closing_and_number(self):
+        roles=['title','recipient','body','attachment','signature','date','signer']
+        self.fixture(''.join(map(para,['标题','各单位：','正文','附件：说明','单位','2026年12月1日','签发人：张三'])))
+        self.call({'roles':dict(enumerate(roles)), 'template':{
+            'closing':{'recipient_lines':0,'signature_lines':1.5,'attachment_lines':2,'date_inset_chars':3,'signer_inset_chars':2},
+            'page_number':{'font':'楷体','odd':'left','even':'right','size':12,'dash_size':10.5,'inset_chars':2}}})
+        for i,v in [(1,0),(3,1200),(4,900)]:
+            self.assertEqual(get(node(self.body[i],'w:pPr/w:spacing'),'before'),str(v))
+        for i,v in [(5,'300'),(6,'200')]:
+            self.assertEqual(get(node(self.body[i],'w:pPr/w:ind'),'rightChars'),v)
+        for part,key in [('default','left'),('even','right')]:
+            p=xml(self.parts['word/gw-'+part+'.xml'])[0]
+            self.assertEqual(get(node(p,'w:pPr/w:jc'),'val'),key)
+            self.assertEqual(get(node(p,'w:pPr/w:ind'),key),'420')
+            self.assertEqual(get(node(p,'w:r/w:rPr/w:sz'),'val'),'21')
+    def test_invalid_layout(self):
+        self.fixture()
+        for template in [{'body':{'char_spacing':-2.5}}, {'title':{'space_before':-1}},
+                {'page':{'left_cm':9,'right_cm':10}}, {'page':{'characters':1.2}},
+                {'heading1':{'follow_body':'yes'}},{'options':{'grid':1}}, {'closing':{'signature_lines':99}},
+                {'heading3':{'line_spacing':0}}, {'body':{'alignment':'spread'}}, {'body':{'font':' '}}]:
+            with self.subTest(template=template):
+                self.assertIn('error',self.call({'template':template},True))
     def test_damaged(self):
         self.src.write_bytes(b'bad')
         self.assertIn('error',self.call(error=True))
