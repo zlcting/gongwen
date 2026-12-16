@@ -58,11 +58,24 @@ static int num(const Json &j,const char *key,double multiplier=1,double max=200)
     check(v>=0 && v<=max,"模板的数值超出范围");
     return int(std::round(v*multiplier));
 }
-static void font(Node pr,const string &cn,const string &latin,int halfPt) {
+static void clearWhiteFill(Node pr) {
+    auto shd=pr.child("w:shd");
+    if(shd && !shd.attribute("w:themeFill") && !strcmp(shd.attribute("w:val").value(),"clear") &&
+       !strcmp(shd.attribute("w:fill").value(),"FFFFFF")) pr.remove_child(shd);
+}
+static void font(Node pr,const string &cn,const string &latin,int halfPt,bool grid=false) {
     Node f=child(pr,"w:rFonts");
     for(auto k:{"w:asciiTheme","w:eastAsiaTheme","w:hAnsiTheme","w:cstheme"}) f.remove_attribute(k);
     set(f,"w:ascii",latin); set(f,"w:hAnsi",latin); set(f,"w:eastAsia",cn);
     val(pr,"w:sz",halfPt); val(pr,"w:szCs",halfPt);
+    // Paragraph snapToGrid only controls line pitch. Runs independently opt
+    // into character pitch, even when an input section already has a grid.
+    val(pr,"w:snapToGrid",grid?1:0);
+    val(pr,"w:spacing",0);
+    val(pr,"w:w",100);
+    val(pr,"w:kern",0);
+    pr.remove_child("w:fitText");
+    clearWhiteFill(pr);
 }
 static void indent(Node pr,int first,int left,int right,int pt) {
     auto ind=child(pr,"w:ind");
@@ -75,18 +88,113 @@ static string runText(Node run) {
     for(auto n:run.children("w:t")) s+=n.child_value();
     return s;
 }
-static void formatParagraph(Node p,const Line &l,const Json &t,int dateWidth,bool gap) {
+// Remove typed indentation only at the beginning of plain body paragraphs.
+// Stop at tabs, breaks and other non-text content, including across runs.
+static void clearLeadingSpaces(Node p) {
+    for(auto r:p.children("w:r")) for(auto n:r.children()) {
+        if(!strcmp(n.name(),"w:rPr")) continue;
+        if(strcmp(n.name(),"w:t")) return;
+        string s=n.child_value();
+        auto i=leadingSpaces(s);
+        if(i==0 && s.empty()) continue;
+        if(i==s.size()) n.remove_children();
+        else {
+            if(i) n.text().set(s.c_str()+i);
+            return;
+        }
+    }
+}
+// Use paragraph-wide neighbors, since WPS may put a decimal point in
+// a different run from its digits. Breaks/tabs are represented by zero.
+static bool western(const string &s,size_t i) {
+    auto digit=[](char c){return c>='0' && c<='9';};
+    auto letter=[](char c){return (c>='A' && c<='Z') || (c>='a' && c<='z');};
+    char c=s[i],a=i?s[i-1]:0,b=s[i+1];
+    if(digit(c) || letter(c)) return true;
+    if(c=='%' && digit(a)) return true;
+    if((c=='.' || c==',' || c==':' || c=='/') && digit(a) && digit(b)) return true;
+    if((c=='-' || c=='+') && digit(b)) return true;
+    if(c==' ' || c=='.' || c=='-' || c=='\'') return letter(a) && letter(b);
+    return false;
+}
+static void formatRuns(Node p,const string &cn,const string &latin,const string &signer,
+                       int size,bool grid,size_t &splits) {
+    string text;
+    for(auto r:p.children("w:r")) for(auto n:r.children()) {
+        if(!strcmp(n.name(),"w:t")) text+=n.child_value();
+        else if(strcmp(n.name(),"w:rPr")) text+='\0';
+    }
+    auto name=string::npos;
+    if(!signer.empty()) {
+        auto pos=text.find("：");
+        if(pos!=string::npos) name=pos+3;
+        else if((pos=text.find(':'))!=string::npos) name=pos+1;
+    }
+    size_t pos=0;
+    for(auto r=p.child("w:r");r;) {
+        auto next=r.next_sibling("w:r");
+        Node out=r;
+        int current=-1;
+        for(auto n=r.first_child();n;) {
+            auto after=n.next_sibling();
+            if(!strcmp(n.name(),"w:rPr")) {n=after;continue;}
+            if(strcmp(n.name(),"w:t") || !*n.child_value()) {
+                if(strcmp(n.name(),"w:t")) ++pos;
+                if(out!=r) out.append_move(n);
+                n=after;
+                continue;
+            }
+            // UTF-8 continuation bytes always have the same (non-ASCII)
+            // classification as their leading byte. Never split a codepoint.
+            size_t end=pos+strlen(n.child_value());
+            bool first=true;
+            while(pos<end) {
+                size_t start=pos;
+                auto style=[&](size_t i){return (i>=name?2:0)+(western(text,i)?1:0);};
+                int kind=style(pos);
+                while(++pos<end && style(pos)==kind) {}
+                if(kind!=current) {
+                    if(current!=-1) {
+                        check(++splits<=100000,"文档中混排片段过多，请分篇处理");
+                        out=p.insert_child_after("w:r",out);
+                        for(auto a:r.attributes()) out.append_copy(a);
+                        out.append_copy(r.child("w:rPr"));
+                    }
+                    const auto &face=(kind&2)?signer:cn;
+                    font(props(out,"w:rPr"),face,(kind&1)?latin:face,size,grid);
+                    current=kind;
+                }
+                Node part=first?n:out.append_child("w:t");
+                if(!first) for(auto a:n.attributes()) part.append_copy(a);
+                if(first && out!=r) out.append_move(n);
+                if(!first || pos<end) {
+                    part.text().set(text.substr(start,pos-start).c_str());
+                    set(part,"xml:space","preserve");
+                }
+                first=false;
+            }
+            n=after;
+        }
+        if(current==-1) font(props(r,"w:rPr"),cn,latin,size,grid);
+        r=next;
+    }
+}
+static void formatParagraph(Node p,const Line &l,const Json &t,int dateWidth,bool gap,bool grid,size_t &splits) {
     auto &role=l.role;
     if(role=="keep" || role=="issuer") return;
     auto &b=t.at("body");
     bool heading=role.find("heading")==0, title=role=="title";
-    const auto &spec=(title || heading)?t.at(role):b;
+    bool block=role=="chapterNumber" || role=="chapter" || role=="subtitle";
+    const auto &spec=(title || heading)?t.at(role):role=="chapter"?t.at("heading1"):
+                     role=="chapterNumber"?t.at("heading2"):b;
     int size=num(spec,"size",2), line=num(title?spec:b,"line_spacing",20);
     auto cn=spec.at("font").get<string>(), latin=t.at("latin").at("font").get<string>();
     if(role=="mark") cn=t.at("mark").at("font").get<string>();
     Node pr=props(p,"w:pPr");
-    if(title || heading || role=="signature") val(pr,"w:keepNext",1);
+    clearWhiteFill(pr);
+    if(title || heading || block || role=="signature") val(pr,"w:keepNext",1);
     if(heading) val(pr,"w:outlineLvl",role.back()-'1');
+    else if(role=="chapter") val(pr,"w:outlineLvl",0);
     else if(title || pr.child("w:outlineLvl")) val(pr,"w:outlineLvl",9);
     val(pr,"w:snapToGrid",0);
     auto sp=child(pr,"w:spacing");
@@ -95,10 +203,12 @@ static void formatParagraph(Node p,const Line &l,const Json &t,int dateWidth,boo
     set(sp,"w:before",gap?(role=="signature"?3*line:(role=="attachment" || role=="recipient")?line:0):0); set(sp,"w:after",0);
     bool numbered=pr.child("w:numPr");
     int first=(role=="body" || heading || role=="attachment")?num(b,"first_line_indent_chars",100,12):0;
+    if(role=="body" && !numbered) clearLeadingSpaces(p);
+    else first=std::max(0,first-l.leadingIndent);
     int left=0,right=0;
     string align=title?spec.at("alignment").get<string>():"both";
     if(role=="mark" || role=="recipient" || role=="attachment" || heading) align="left";
-    if(role=="number") align="center";
+    if(role=="number" || block) align="center";
     if(role=="signer"){align="right";right=100;}
     if(role=="signature" || role=="date") {
         align="right"; right=400;
@@ -106,49 +216,25 @@ static void formatParagraph(Node p,const Line &l,const Json &t,int dateWidth,boo
     }
     if(!numbered) indent(pr,first,left,right,size/2);
     set(child(pr,"w:jc"),"w:val",align);
-    font(child(pr,"w:rPr"),cn,latin,size);
-    bool name=false;
-    for(auto r=p.child("w:r");r;) {
-        auto next=r.next_sibling("w:r");
-        // Split the simple label/name case without rebuilding runs containing fields or formatting objects.
-        if(role=="signer" && !name) {
-            string s=runText(r);
-            auto pos=s.find_last_of(':');
-            auto wide=s.find("：");
-            auto cut=wide!=string::npos?wide+3:pos!=string::npos?pos+1:0;
-            auto tx=r.child("w:t");
-            if(cut && cut<s.size() && tx && !tx.next_sibling() && s==tx.child_value() &&
-               (r.first_child()==tx || (r.first_child()==r.child("w:rPr") && r.first_child().next_sibling()==tx))) {
-                next=p.insert_copy_after(r,r);
-                next.child("w:t").text().set(s.substr(cut).c_str());
-                tx.text().set(s.substr(0,cut).c_str());
-                set(next.child("w:t"),"xml:space","preserve");
-            }
-            font(props(r,"w:rPr"),cn,latin,size);
-            name=cut!=0;
-        } else font(props(r,"w:rPr"),name?t.at("signer_name").at("font").get<string>():cn,latin,size);
-        r=next;
-    }
+    bool useGrid=grid && role=="body";
+    font(child(pr,"w:rPr"),cn,latin,size,useGrid);
+    formatRuns(p,cn,latin,role=="signer"?t.at("signer_name").at("font").get<string>():"",size,useGrid,splits);
 }
-// ISO 29500 docGrid.charSpace uses the size of Normal, not the formatted runs.
-// https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.docgrid.characterspace
-static double normalSize(Package &pkg) {
-    if(!pkg.has("word/styles.xml")) return 11;
+static std::set<string> webStyles(Package &pkg) {
+    std::set<string> ids;
+    if(!pkg.has("word/styles.xml")) return ids;
     Xml styles;
     parse(styles,pkg.read("word/styles.xml"));
     auto root=styles.child("w:styles");
-    auto attr=[](Node r) {return r.child("w:sz").attribute("w:val");};
-    double size=attr(root.child("w:docDefaults").child("w:rPrDefault").child("w:rPr")).as_double(22);
     for(auto style:root.children("w:style")) {
         if(string(style.attribute("w:type").value())!="paragraph") continue;
-        if(style.attribute("w:default").as_bool() || string(style.attribute("w:styleId").value())=="Normal") {
-            size=attr(style.child("w:rPr")).as_double(size);
-            break;
-        }
+        string name=style.child("w:name").attribute("w:val").value();
+        if(style.attribute("w:styleId").value()[0] && (name=="Normal (Web)" || name=="正文(Web)" || name=="正文 (Web)"))
+            ids.insert(style.attribute("w:styleId").value());
     }
-    return size>0 && size<=800?size/2:11;
+    return ids;
 }
-static void pageSetup(Node section,const Json &t,bool page,bool grid,double normal) {
+static void pageSetup(Node section,const Json &t,bool page,bool grid) {
     auto &spec=t.at("page");
     auto sz=page?child(section,"w:pgSz"):section.child("w:pgSz");
     auto m=page?child(section,"w:pgMar"):section.child("w:pgMar");
@@ -168,7 +254,10 @@ static void pageSetup(Node section,const Json &t,bool page,bool grid,double norm
         check(w>0 && h>0 && lines && count,"模板的网格或边距无效");
         auto g=child(section,"w:docGrid");
         set(g,"w:type","linesAndChars"); set(g,"w:linePitch",int(std::round(double(h)/lines)));
-        set(g,"w:charSpace",int(std::round((double(w)/(20*count)-normal)*4096)));
+        // Grid pitch is additive. Target the actual body runs, which may
+        // be much larger than Normal. Never squeeze text to fit a narrow section.
+        double bodyPt=num(t.at("body"),"size",2)/2.0;
+        set(g,"w:charSpace",int(std::round(std::max(0.0,double(w)/(20*count)-bodyPt)*4096)));
     }
 }
 
@@ -254,11 +343,18 @@ static bool footer(Package &pkg,Node root,vector<Node> &sections,const Json &t,X
     };
     auto s=cfg.child("w:settings");
     bool wasEven=on(s.child("w:evenAndOddHeaders"));
+    const auto &number=t.at("page_number");
+    // Word uses a single switch for both headers and footers. Keep distinct
+    // existing headers even when all new page numbers are centered.
+    bool useEven=number.at("odd")!=number.at("even") ||
+        (wasEven && std::any_of(sections.begin(),sections.end(),[](Node sec){
+            return bool(sec.child("w:headerReference"));
+        }));
     std::map<string,string> ids;
     std::set<string> verified;
     vector<Node> replaceRefs;
     for(auto sec:sections) {
-        if(!wasEven && sec.find_child_by_attribute("w:headerReference","w:type","even")) {
+        if(useEven && !wasEven && sec.find_child_by_attribute("w:headerReference","w:type","even")) {
             warnings.push_back("已保留原有奇偶页眉设置，跳过页码");return false;
         }
         for(auto ref:sec.children("w:footerReference")) {
@@ -281,13 +377,15 @@ static bool footer(Package &pkg,Node root,vector<Node> &sections,const Json &t,X
         addPart("settings.xml","settings");
     }
     set(root,"xmlns:r",R);
-    val(s,"w:evenAndOddHeaders",1);
+    if(useEven) val(s,"w:evenAndOddHeaders",1);
+    else s.remove_child("w:evenAndOddHeaders");
     for(auto sec:sections) {
-        if(!wasEven) {
+        if(useEven && !wasEven) {
             auto hdr=sec.find_child_by_attribute("w:headerReference","w:type","default");
             if(hdr) set(sec.insert_copy_after(hdr,hdr),"w:type","even");
         }
         for(string type:{"default","even","first"}) {
+            if(type=="even" && !useEven) continue;
             if(type=="first" && !on(sec.child("w:titlePg"))) continue;
             string target="gw-"+type+".xml";
             if(!ids.count(type)) {
@@ -322,6 +420,7 @@ static void process(Package &pkg,const Json &options,Json &report,gw_result *res
     auto t=Json::parse(kDefault);
     if(options.contains("template")) t.merge_patch(options.at("template"));
     check(t.at("page").at("paper")=="A4","当前仅支持 A4 纸张");
+    check(num(t.at("page"),"lines")>0 && num(t.at("page"),"characters")>0,"模板的网格行列数必须大于零");
     for(auto key:fonts::slots) {
         auto face=t.at(key).at("font").get<string>();
         check(!face.empty() && face.find(char(0))==string::npos && chars(face)<32 && face.find_first_of("\t\r\n")==string::npos,"模板字体名称不正确");
@@ -353,7 +452,8 @@ static void process(Package &pkg,const Json &options,Json &report,gw_result *res
         if(skip) ++protectedCount;
         string text;
         for(auto r:p.children("w:r")) text+=runText(r);
-        lines.push_back({trim(text),pr.child("w:pStyle").attribute("w:val").value(),skip?"keep":""});
+        lines.push_back({trim(text),pr.child("w:pStyle").attribute("w:val").value(),skip?"keep":"",
+                         !strcmp(pr.child("w:jc").attribute("w:val").value(),"center"),leadingIndent(text)});
         paragraphs.push_back(p);
         check(lines.size()<=100000,"段落数超过 10 万");
     }
@@ -361,7 +461,7 @@ static void process(Package &pkg,const Json &options,Json &report,gw_result *res
     classify(lines);
     auto overrides=options.value("roles",Json::object());
     if(inspect) report["lines"]=Json::array();
-    size_t formatted=0;
+    size_t formatted=0,splits=0;
     for(size_t i=0;i<lines.size();i++) {
         auto &l=lines[i];
         if(l.role!="keep" && overrides.contains(to_string(i))) {
@@ -375,7 +475,10 @@ static void process(Package &pkg,const Json &options,Json &report,gw_result *res
         }
     }
     if(inspect) return;
-    if(options.value("paragraphs",true)) for(size_t i=0;i<lines.size();i++) {
+    bool page=options.value("page",true), grid=options.value("grid",false);
+    bool apply=options.value("paragraphs",true);
+    auto web=apply?webStyles(pkg):std::set<string>{};
+    if(apply) for(size_t i=0;i<lines.size();i++) {
         auto &l=lines[i];
         if(l.role=="keep" || l.role=="issuer") continue;
         int dateWidth=8;
@@ -385,15 +488,14 @@ static void process(Package &pkg,const Json &options,Json &report,gw_result *res
                 if(c<128) dateWidth+=1; else if((c&192)!=128) dateWidth+=2;
             dateWidth=(dateWidth+1)/2;
         }
-        formatParagraph(paragraphs[i],l,t,dateWidth,i>0 && !lines[i-1].text.empty());
+        if(web.count(l.style)) paragraphs[i].child("w:pPr").remove_child("w:pStyle");
+        formatParagraph(paragraphs[i],l,t,dateWidth,i>0 && !lines[i-1].text.empty(),grid,splits);
         ++formatted;
     }
     auto last=body.child("w:sectPr");
     if(!last) last=body.append_child("w:sectPr");
     sections.push_back(last);
-    bool page=options.value("page",true), grid=options.value("grid",true);
-    double normal=grid?normalSize(pkg):11;
-    if(page || grid) for(auto sec:sections) pageSetup(sec,t,page,grid,normal);
+    if(page || grid) for(auto sec:sections) pageSetup(sec,t,page,grid);
     report["paragraphs"]=formatted;
     report["footer"]=options.value("footer",true) && footer(pkg,root,sections,t,cfg,warnings);
     pkg.put(doc,root);

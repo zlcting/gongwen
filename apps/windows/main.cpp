@@ -16,7 +16,7 @@
 using namespace std;
 using Json=nlohmann::json;
 namespace {
-constexpr wchar_t title[]=L"公文排版助手 1.1.0";
+constexpr wchar_t title[]=L"公文排版助手 1.1.2";
 constexpr UINT progress=WM_APP+1,finished=WM_APP+2;
 enum Id {Add=10,Clear,Preview,Remove,Start,Settings,Open,SaveRoles,CancelRoles,Role,
          Paragraphs,Page,Grid,Footer,Queue,Detail,Status,Fonts,FontList,Folder,Rescan,TempLoad,Install,Back,Replace,UseDefault,Import=51,Export,Reset,Help};
@@ -30,6 +30,7 @@ bool managing=false;
 HANDLE installer=nullptr;
 fontui::Catalog catalog;
 void checkFonts();
+void showFonts(const wstring& msg=L"");
 Json effectiveTemplate();
 struct Job {
     wstring path,output,status=L"待处理",info;
@@ -40,7 +41,8 @@ vector<Job> jobs;
 int current=-1;
 Json tpl,lines,edits;
 struct Choice {const char *id; const wchar_t *label;};
-const Choice choices[]={{"title",L"主标题"},{"recipient",L"主送机关"},{"body",L"正文"},
+const Choice choices[]={{"title",L"主标题"},{"subtitle",L"副标题 / 引言"},
+    {"chapterNumber",L"章节编号"},{"chapter",L"章节标题"},{"recipient",L"主送机关"},{"body",L"正文"},
     {"heading1",L"一级标题"},{"heading2",L"二级标题"},{"heading3",L"三级标题"},{"heading4",L"四级标题"},
     {"attachment",L"附件说明"},{"signature",L"发文机关署名"},{"date",L"成文日期"},
     {"number",L"发文字号"},{"signer",L"签发人"},{"mark",L"份号 / 密级 / 紧急程度"},
@@ -252,6 +254,13 @@ void start() {
         opt[key]=yes;any|=yes;
     }
     if(!any){message(L"请至少选择一项排版内容。");return;}
+    if(!missing.empty() && (opt.at("paragraphs").get<bool>() || opt.at("footer").get<bool>())) {
+        wstring prompt=L"当前系统缺少模板字体："+missing+
+            L"\n\nWPS 可能使用其他字体，字形和分页可能改变。\n选择“是”打开字体管理，选择“否”继续排版。";
+        int answer=MessageBoxW(win,prompt.c_str(),title,MB_YESNOCANCEL|MB_ICONWARNING);
+        if(answer==IDYES) {showFonts();SetFocus(item(FontList));return;}
+        if(answer!=IDNO) return;
+    }
     auto work=new Batch{jobs,opt};
     busy=true;switchView(false);status(L"正在排版，请稍候…");
     auto thread=(HANDLE)_beginthreadex(nullptr,0,processBatch,work,0,nullptr);
@@ -323,7 +332,7 @@ void checkFonts(){
     else notice=(replaceFonts()?L"缺少字体，箭头表示副本采用的替代字体：":L"缺少字体，点击「字体管理」处理：")+missing;
     InvalidateRect(win,nullptr,TRUE);
 }
-void showFonts(const wstring& msg=L"") {
+void showFonts(const wstring& msg) {
     checkFonts();
     SetCursor(LoadCursorW(nullptr,IDC_WAIT));
     fontui::scan(catalog,fontDir);
@@ -391,7 +400,7 @@ void menu() {
     auto id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTALIGN,rect.right,rect.bottom,0,win,nullptr);
     DestroyMenu(m);
     if(id==Help) {
-        message(L"公文排版助手  1.1.0\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。网格为目标值，分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
+        message(L"公文排版助手  1.1.2\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。正文段首缩进空格转为首行缩进两字符，使用标准字距。页码默认居中。勾选文档网格后，正文按模板目标字数调整。分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
     } else if(id==Reset || id==Import) {
         auto before=tpl;
         try {
@@ -448,9 +457,9 @@ void initUI() {
     btn(CancelRoles,L"取消",525,479,102,42);btn(SaveRoles,L"确认类型",639,479,159,42);
     int x=24;
     for(auto [id,s,w]:initializer_list<tuple<int,const wchar_t*,int>>{
-        {Paragraphs,L"段落与字体",152},{Page,L"纸张与边距",150},{Grid,L"文档网格",140},{Footer,L"奇偶页码",132}}) {
+        {Paragraphs,L"段落与字体",152},{Page,L"纸张与边距",150},{Grid,L"文档网格",140},{Footer,L"插入页码",132}}) {
         make(id,L"BUTTON",s,WS_TABSTOP|BS_AUTOCHECKBOX,x,362,w,30);
-        CheckDlgButton(win,id,BST_CHECKED);x+=w;
+        CheckDlgButton(win,id,id==Grid?BST_UNCHECKED:BST_CHECKED);x+=w;
     }
     btn(Fonts,L"字体管理",689,359,109);
     btn(Back,L"返回队列",670,21,128,37);

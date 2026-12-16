@@ -13,22 +13,43 @@ static bool anyPrefix(const string &s,std::initializer_list<const char*> list) {
 int chars(const string &s) {
     return int(std::count_if(s.begin(),s.end(),[](unsigned char c){return (c&192)!=128;}));
 }
+static size_t spaceBytes(const string &s,size_t i) {
+    if(!s.compare(i,3,"　") || !s.compare(i,3,"\u2003")) return 3;
+    if(!s.compare(i,2,"\u00a0")) return 2;
+    return i<s.size() && s[i]==' '?1:0;
+}
+size_t leadingSpaces(const string &s) {
+    size_t i=0;
+    while(auto n=spaceBytes(s,i)) i+=n;
+    return i;
+}
+int leadingIndent(const string &s) {
+    int amount=0;
+    for(size_t i=0;i<s.size() && amount<1200;) {
+        auto n=spaceBytes(s,i);
+        if(!n) break;
+        amount+=n==3?100:50;
+        i+=n;
+    }
+    return amount;
+}
 string trim(string s) {
     size_t i=0, j=s.size();
     while(i<j) {
         if(std::isspace((unsigned char)s[i])) ++i;
-        else if(!s.compare(i,3,"　")) i+=3;
+        else if(auto n=spaceBytes(s,i)) i+=n;
         else break;
     }
     while(i<j) {
         if(std::isspace((unsigned char)s[j-1])) --j;
-        else if(j-i>=3 && !s.compare(j-3,3,"　")) j-=3;
+        else if(j-i>=3 && spaceBytes(s,j-3)==3) j-=3;
+        else if(j-i>=2 && spaceBytes(s,j-2)==2) j-=2;
         else break;
     }
     return s.substr(i,j-i);
 }
 bool validRole(const string &s) {
-    for(auto p:{"keep","title","body","heading1","heading2","heading3","heading4",
+    for(auto p:{"keep","title","subtitle","chapterNumber","chapter","body","heading1","heading2","heading3","heading4",
                 "recipient","attachment","date","signature","mark","issuer","number","signer"})
         if(s==p) return true;
     return false;
@@ -97,7 +118,15 @@ void classify(std::vector<Line> &lines) {
             preamble=false;
             auto style=line.style;
             for(auto &c:style) if(c>='A' && c<='Z') c+=32;
-            if(isDate(s)) {
+            const auto prev=previous>=0?lines[previous].role:string();
+            // Only treat an isolated, centered Chinese numeral as a chapter marker.
+            // Ordinary inline headings such as （一）安排 keep their original level.
+            if(line.centered && starts(s,"（") && ends(s,"）") && s.size()>6 &&
+               chars(s)<=5 && digits(s,3,true)==s.size()-3) r="chapterNumber";
+            else if((prev=="title" || prev=="chapter" || prev=="chapterNumber") &&
+                    starts(s,"——") && chars(s)<=80) r="subtitle";
+            else if(prev=="chapterNumber" && line.centered && shortLabel(s)) r="chapter";
+            else if(isDate(s)) {
                 r="date";
                 if(previous>=0) {
                     auto &prev=lines[previous];
@@ -112,7 +141,7 @@ void classify(std::vector<Line> &lines) {
             else if(style.size()==8 && starts(style,"heading") && style.back()>='1' && style.back()<='4') r=style;
             else r="body";
             if(r=="title") title=true;
-            else intro=false;
+            else if(r!="subtitle") intro=false;
         }
         previous=int(i);
     }

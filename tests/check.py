@@ -53,23 +53,23 @@ class Format(unittest.TestCase):
         sect=node(self.body,'w:sectPr')
         m=node(sect,'w:pgMar')
         self.assertEqual([get(m,k) for k in ('left','right','top','bottom')],['1440']*4)
-        self.assertEqual(get(node(sect,'w:docGrid'),'linePitch'),'634')
+        self.assertIsNone(node(sect,'w:docGrid'))
         self.assertEqual(get(node(self.body[0],'w:r/w:rPr/w:sz'),'val'),'44')
         self.assertEqual(get(node(self.body[2],'w:pPr/w:spacing'),'before'),'0')
         self.assertEqual(get(node(self.body[2],'w:pPr/w:spacing'),'line'),'560')
         self.assertEqual(get(node(self.body[2],'w:pPr/w:ind'),'firstLineChars'),'200')
         self.assertEqual(get(node(self.body[1],'w:pPr/w:ind'),'firstLineChars'),'0')
         refs={n.get('Id'):n.get('Target') for n in xml(self.parts['word/_rels/document.xml.rels'])}
-        self.assertEqual(len(sect.findall('w:footerReference',ns)),2)
+        self.assertEqual(len(sect.findall('w:footerReference',ns)),1)
         for r in sect.findall('w:footerReference',ns):
             part='word/'+refs[r.get('{'+R+'}id')]
             f=xml(self.parts[part])
-            self.assertEqual(get(node(f,'w:p/w:pPr/w:jc'),'val'),'left' if get(r,'type')=='even' else 'right')
+            self.assertEqual(get(node(f,'w:p/w:pPr/w:jc'),'val'),'center')
             self.assertIn('PAGE',node(f,'.//w:instrText').text)
             runs=f.findall('w:p/w:r',ns)
             self.assertEqual([get(node(r,'w:rPr/w:sz'),'val') for r in runs],['28','21','21','21','21','21','28'])
             self.assertEqual(get(node(runs[4],'w:rPr/w:rFonts'),'ascii'),'宋体')
-        self.assertIsNotNone(node(xml(self.parts['word/settings.xml']),'w:evenAndOddHeaders'))
+        self.assertIsNone(node(xml(self.parts['word/settings.xml']),'w:evenAndOddHeaders'))
     def test_structure(self):
         a=['000123','秘密★5年','加急','示例机关文件','示发〔2026〕5号','关于报送年度总结的通知','各单位：',
            '一、说明','（二）安排','1.内容','（1）要求','2.53 万人参加。','附件：目录','示例机关','2026年12月14日']
@@ -107,7 +107,7 @@ class Format(unittest.TestCase):
          parts={'word/footer1.xml':f'<w:ftr xmlns:w="{W}"><w:p><w:pPr><w:pStyle w:val="footer"/></w:pPr></w:p></w:ftr>',
                 'word/_rels/document.xml.rels':f'<Relationships xmlns="{rel}"><Relationship Id="abc" Type="{R}/footer" Target="footer1.xml"/></Relationships>'})
         self.assertTrue(self.call()['footer'])
-        self.assertEqual(len(self.body.findall('.//w:footerReference',ns)),2)
+        self.assertEqual(len(self.body.findall('.//w:footerReference',ns)),1)
         self.assertIn('word/gw-default.xml',self.parts)
     def test_repeat(self):
         self.fixture(body=para("签发人：张某")+para("某某通知")+para("一、主要内容")+para('会议于 10:00 开始。'))
@@ -133,15 +133,118 @@ class Format(unittest.TestCase):
     def test_sections(self):
         self.fixture('<w:p><w:pPr><w:sectPr><w:pgSz w:orient="landscape"/></w:sectPr></w:pPr></w:p>'+para("标题"),'<w:titlePg/>')
         self.call()
-        self.assertEqual(len(self.body.findall('.//w:footerReference',ns)),5)
+        self.assertEqual(len(self.body.findall('.//w:footerReference',ns)),3)
         self.assertEqual(get(node(self.body,'.//w:pgSz'),'w'),'16838')
-    def test_grid_uses_normal_size(self):
+    def test_grid_uses_body_pitch(self):
         styles=f'<w:styles xmlns:w="{W}"><w:style w:default="1" w:type="paragraph" w:styleId="a"><w:rPr><w:sz w:val="21"/></w:rPr></w:style></w:styles>'
         self.fixture(parts={'word/styles.xml':styles})
-        self.call()
+        self.call({'grid':True})
         grid=node(self.body,'w:sectPr/w:docGrid')
-        self.assertEqual(int(get(grid,'charSpace')),round(((11906-2880)/20/28-10.5)*4096))
+        self.assertEqual(get(grid,'linePitch'),'634')
+        self.assertEqual(int(get(grid,'charSpace')),round(((11906-2880)/20/28-16)*4096))
+        self.assertEqual([get(node(p,'w:r/w:rPr/w:snapToGrid'),'val') for p in self.body[:3]],['0','0','1'])
         self.assertEqual(self.parts['word/styles.xml'],styles.encode())
+    def test_web_spacing_and_old_grid(self):
+        styles=f'<w:styles xmlns:w="{W}"><w:style w:type="paragraph" w:styleId="2"><w:name w:val="Normal (Web)"/></w:style></w:styles>'
+        p=('<w:p><w:pPr><w:pStyle w:val="2"/><w:shd w:val="clear" w:fill="FFFFFF"/>'
+           '<w:rPr><w:spacing w:val="8"/></w:rPr></w:pPr><w:r><w:rPr><w:b/>'
+           '<w:snapToGrid/><w:spacing w:val="7"/><w:w w:val="140"/><w:fitText w:val="500"/>'
+           '<w:shd w:val="clear" w:fill="FFDD00"/></w:rPr><w:t>\u2003</w:t></w:r>'
+           '<w:r><w:t>\u2003保留  内容。</w:t></w:r></w:p>')
+        self.fixture(para('报告')+p+p, '<w:docGrid w:type="linesAndChars" w:charSpace="23011"/>',
+                     {'word/styles.xml':styles})
+        self.call({'roles':{'2':'keep'}})
+        p=self.body[1]
+        self.assertEqual(text(p),'保留  内容。')
+        self.assertIsNone(node(p,'w:pPr/w:pStyle'))
+        self.assertIsNone(node(p,'w:pPr/w:shd'))
+        self.assertIsNotNone(node(p,'w:r/w:rPr/w:b'))
+        self.assertEqual(get(node(p,'w:r/w:rPr/w:shd'),'fill'),'FFDD00')
+        self.assertEqual(get(node(p,'w:pPr/w:ind'),'firstLineChars'),'200')
+        for r in p.findall('.//w:rPr',ns):
+            self.assertEqual([get(node(r,'w:'+k),'val') for k in ('spacing','w','snapToGrid')],['0','100','0'])
+            self.assertIsNone(node(r,'w:fitText'))
+        self.assertEqual(get(node(self.body[2],'w:r/w:rPr/w:spacing'),'val'),'7')
+    def test_indentation_and_chapters(self):
+        def center(s):return para(s).replace('<w:p>','<w:p><w:pPr><w:jc w:val="center"/></w:pPr>')
+        lines=['标题','——副标题','（一）','独立章节','——“引言”']
+        rest=['\u2003正文。','　　示例。','    文本。','（一）普通标题','（二）','\u2003\u2003']
+        self.fixture(''.join(map(center,lines))+''.join(map(para,rest)))
+        self.assertEqual([x['role'] for x in self.call({'inspect':True})['lines']],
+            'title subtitle chapterNumber chapter subtitle body body body heading2 heading2'.split())
+        self.call()
+        self.assertEqual(text(self.body),''.join(lines+['正文。','示例。','文本。']+rest[3:]))
+        for p in self.body[:5]:
+            self.assertEqual(get(node(p,'w:pPr/w:jc'),'val'),'center')
+            self.assertEqual(get(node(p,'w:pPr/w:ind'),'firstLineChars'),'0')
+        self.assertEqual([get(node(p,'w:pPr/w:ind'),'firstLineChars') for p in self.body[5:9]],['200']*4)
+        self.assertEqual(get(node(self.body[3],'w:r/w:rPr/w:rFonts'),'eastAsia'),'黑体')
+        self.assertIsNone(node(self.body[10],'w:pPr'))
+    def test_switch_old_footer(self):
+        self.fixture()
+        self.call({'template':{'page_number':{'odd':'right','even':'left'}}})
+        self.assertIsNotNone(node(xml(self.parts['word/settings.xml']),'w:evenAndOddHeaders'))
+        for path,align in [('default','right'),('even','left')]:
+            self.assertEqual(get(node(xml(self.parts['word/gw-'+path+'.xml']),'w:p/w:pPr/w:jc'),'val'),align)
+        self.src,self.dst=self.dst,self.dst.with_name('new.docx')
+        self.call()
+        self.assertIsNone(node(xml(self.parts['word/settings.xml']),'w:evenAndOddHeaders'))
+        for path in ['default','even']:
+            f=xml(self.parts['word/gw-'+path+'.xml'])
+            self.assertEqual(get(node(f,'w:p/w:pPr/w:jc'),'val'),'center')
+            self.assertEqual(len(f.findall('.//w:instrText',ns)),1)
+    def test_center_with_distinct_headers(self):
+        self.fixture(sect='<w:headerReference w:type="default" r:id="aa"/><w:headerReference w:type="even" r:id="bb"/>',
+            parts={'word/settings.xml':f'<w:settings xmlns:w="{W}"><w:evenAndOddHeaders/></w:settings>'})
+        self.call()
+        self.assertIsNotNone(node(xml(self.parts['word/settings.xml']),'w:evenAndOddHeaders'))
+        self.assertEqual([n.get('{'+R+'}id') for n in self.body.findall('.//w:headerReference',ns)],['aa','bb'])
+        for path in ['default','even']:
+            f=xml(self.parts['word/gw-'+path+'.xml'])
+            self.assertEqual(get(node(f,'w:p/w:pPr/w:jc'),'val'),'center')
+    def test_real_indent_and_exceptions(self):
+        numbered='<w:p><w:pPr><w:numPr/><w:ind w:hanging="340"/></w:pPr><w:r><w:t>  列表。</w:t></w:r></w:p>'
+        p=('<w:p><w:pPr><w:ind w:firstLineChars="400" w:hanging="480"/></w:pPr>'
+           '<w:r><w:t> 　</w:t><w:t>  第一  行。</w:t><w:br/><w:t>  第二行。</w:t></w:r></w:p>')
+        self.fixture(para('标题')+p+numbered+para('    保留。'))
+        self.call({'roles':{'3':'keep'}})
+        self.assertEqual(text(self.body[1]),'第一  行。  第二行。')
+        ind=node(self.body[1],'w:pPr/w:ind')
+        self.assertEqual([get(ind,k) for k in ('firstLineChars','firstLine','hanging')],['200','640',None])
+        self.assertEqual(text(self.body[2]),'  列表。')
+        self.assertEqual(get(node(self.body[2],'w:pPr/w:ind'),'hanging'),'340')
+        self.assertEqual(text(self.body[3]),'    保留。')
+    def test_mixed_faces(self):
+        s='“三星级800元,二星级700元。”WPS：1,200.50元（+36.8%），甲:乙。'
+        self.fixture(para('标题')+para(s).replace('<w:r>','<w:r><w:rPr><w:b/><w:color w:val="AA1122"/></w:rPr>')+para('一、项目2:说明'))
+        self.call()
+        p=self.body[1]
+        self.assertEqual(text(p),s)
+        for p,face in [(p,'仿宋_GB2312'),(self.body[2],'黑体')]:
+            for r in p.findall('w:r',ns):
+                fonts=node(r,'w:rPr/w:rFonts')
+                expected='Times New Roman' if text(r) in ['800','700','WPS','1,200.50','+36.8%','2'] else face
+                self.assertEqual(get(fonts,'ascii'),expected)
+                self.assertEqual(get(fonts,'eastAsia'),face)
+                if p is self.body[1]:
+                    self.assertIsNotNone(node(r,'w:rPr/w:b'))
+                    self.assertEqual(get(node(r,'w:rPr/w:color'),'val'),'AA1122')
+        self.assertEqual([text(r) for r in self.body[1].findall('w:r',ns) if get(node(r,'w:rPr/w:rFonts'),'ascii')=='Times New Roman'],
+                         ['800','700','WPS','1,200.50','+36.8%'])
+    def test_split_decimal_and_objects(self):
+        p=('<w:p><w:r><w:t>比例36</w:t></w:r><w:r><w:t>.</w:t></w:r>'
+           '<w:r><w:t>8</w:t><w:t>%</w:t><w:tab/><w:t>中9</w:t><w:br/><w:t>，结束。</w:t></w:r></w:p>')
+        self.fixture(para('标题')+p)
+        self.call()
+        self.assertEqual(text(self.body[1]),'比例36.8%中9，结束。')
+        self.assertEqual([x.tag for x in self.body[1].iter() if x.tag in [w+'br',w+'tab']],[w+'tab',w+'br'])
+        for r in self.body[1].findall('w:r',ns):
+            face='Times New Roman' if text(r) in ['36','.','8%','9'] else '仿宋_GB2312'
+            self.assertEqual(get(node(r,'w:rPr/w:rFonts'),'ascii'),face)
+        before=self.parts
+        self.src,self.dst=self.dst,self.dst.with_name('second.docx')
+        self.call()
+        self.assertEqual(self.parts,before)
     def test_disable_page(self):
         self.fixture(sect='<w:pgMar w:top="990"/>')
         self.call({'page':False,'grid':False,'footer':False})

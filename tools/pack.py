@@ -13,7 +13,7 @@ font_help=('请将已授权的字体文件放在本目录。\n\n'+font_help+'\n'
 (dist/'fonts'/'README.txt').write_bytes(font_help)
 manual+='\n## 随包样稿\n\n用 sample.docx 试排，打开生成的副本，与 expected.docx 比较。示例使用虚构内容，包含四级标题、附件、署名、日期和第二页的表格。\n'
 manual=manual.replace(chr(96),'').replace('## ','').replace('# ','').replace('\n','\r\n')
-out=dist/'GongWen-1.1.0-win32.zip'
+out=dist/'GongWen-1.1.2-win32.zip'
 with tempfile.TemporaryDirectory() as d:
     formatted=Path(d)/'expected.docx'
     subprocess.run([root/'.build/native/gw',sample,formatted],check=True)

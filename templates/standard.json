@@ -32,8 +32,8 @@
     "font": "宋体",
     "size": 10.5,
     "dash_size": 14,
-    "odd": "right",
-    "even": "left",
+    "odd": "center",
+    "even": "center",
     "inset_chars": 1
   }
 }
