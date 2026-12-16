@@ -1,6 +1,7 @@
 #include "roles.h"
 #include <algorithm>
 #include <cctype>
+#include <string_view>
 
 namespace gw {
 using std::string;
@@ -49,7 +50,7 @@ string trim(string s) {
     return s.substr(i,j-i);
 }
 bool validRole(const string &s) {
-    for(auto p:{"keep","title","subtitle","chapterNumber","chapter","body","heading1","heading2","heading3","heading4",
+    for(auto p:{"keep","title","subtitle","chapterNumber","chapter","body","heading1","heading2","inline2","heading3","heading4",
                 "recipient","attachment","date","signature","mark","issuer","number","signer"})
         if(s==p) return true;
     return false;
@@ -76,7 +77,7 @@ static bool isDate(const string &s) {
     }
     return false;
 }
-static string heading(const string &s) {
+string heading(const string &s) {
     size_t start=starts(s,"（")?3:starts(s,"(")?1:0;
     for(bool cn:{true,false}) {
         auto j=digits(s,start,cn);
@@ -91,6 +92,38 @@ static string heading(const string &s) {
         }
     }
     return "";
+}
+// Return the UTF-8 boundary only if a body follows. Do not stop inside
+// quoted speech, parentheses, book titles, decimal numbers or initials.
+size_t headingEnd(const string &text,size_t formatChange) {
+    std::string_view s(text);
+    std::vector<std::string_view> closers;
+    for(size_t i=0;i<s.size();) {
+        auto start=i++;
+        while(i<s.size() && ((unsigned char)s[i]&192)==128) ++i;
+        auto ch=s.substr(start,i-start);
+        if(!closers.empty() && ch==closers.back()) closers.pop_back();
+        else if(ch=="“") closers.push_back("”");
+        else if(ch=="‘") closers.push_back("’");
+        else if(ch=="《") closers.push_back("》");
+        else if(ch=="「") closers.push_back("」");
+        else if(ch=="（") closers.push_back("）");
+        else if(ch=="(") closers.push_back(")");
+        else if(ch=="\"") closers.push_back("\"");
+        if(!closers.empty()) continue;
+        if(ch=="。" || ch=="！" || ch=="？" || ch=="!" || ch=="?" || ch=="\n" ||
+           (ch=="." && i<s.size() && (s[i]==' ' || (unsigned char)s[i]>=128))) {
+            return i<s.size() && !trim(text.substr(i)).empty()?i:0;
+        }
+        // A transition after the number alone is common and not a title.
+        // Keep a following punctuation mark with the title.
+        if(i==formatChange && ch!="）" && ch!=")" && i<s.size()) {
+            auto tail=trim(text.substr(i));
+            if(!tail.empty() && !anyPrefix(tail,{"。","！","？","!","?",".","，",",","、","；","："}))
+                return i;
+        }
+    }
+    return 0;
 }
 static bool shortLabel(const string &s) {
     if(chars(s)>64) return false;

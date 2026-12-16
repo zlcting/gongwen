@@ -16,7 +16,7 @@
 using namespace std;
 using Json=nlohmann::json;
 namespace {
-constexpr wchar_t title[]=L"公文排版助手 1.1.2";
+constexpr wchar_t title[]=L"公文排版助手 1.1.3";
 constexpr UINT progress=WM_APP+1,finished=WM_APP+2;
 enum Id {Add=10,Clear,Preview,Remove,Start,Settings,Open,SaveRoles,CancelRoles,Role,
          Paragraphs,Page,Grid,Footer,Queue,Detail,Status,Fonts,FontList,Folder,Rescan,TempLoad,Install,Back,Replace,UseDefault,Import=51,Export,Reset,Help};
@@ -43,7 +43,7 @@ Json tpl,lines,edits;
 struct Choice {const char *id; const wchar_t *label;};
 const Choice choices[]={{"title",L"主标题"},{"subtitle",L"副标题 / 引言"},
     {"chapterNumber",L"章节编号"},{"chapter",L"章节标题"},{"recipient",L"主送机关"},{"body",L"正文"},
-    {"heading1",L"一级标题"},{"heading2",L"二级标题"},{"heading3",L"三级标题"},{"heading4",L"四级标题"},
+    {"heading1",L"一级标题"},{"heading2",L"二级标题"},{"inline2",L"二级标题＋正文"},{"heading3",L"三级标题"},{"heading4",L"四级标题"},
     {"attachment",L"附件说明"},{"signature",L"发文机关署名"},{"date",L"成文日期"},
     {"number",L"发文字号"},{"signer",L"签发人"},{"mark",L"份号 / 密级 / 紧急程度"},
     {"issuer",L"原有红头（保留）"},{"keep",L"保留原格式"}};
@@ -400,7 +400,7 @@ void menu() {
     auto id=TrackPopupMenu(m,TPM_RETURNCMD|TPM_RIGHTALIGN,rect.right,rect.bottom,0,win,nullptr);
     DestroyMenu(m);
     if(id==Help) {
-        message(L"公文排版助手  1.1.2\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。正文段首缩进空格转为首行缩进两字符，使用标准字距。页码默认居中。勾选文档网格后，正文按模板目标字数调整。分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
+        message(L"公文排版助手  1.1.3\n\n仅支持未加密的标准 DOCX。旧版 DOC 和 WPS 文件请先另存为 DOCX。\n\n内置 A4 四边 2.54 厘米，正文 28 磅固定行距。正文段首缩进空格转为首行缩进两字符，使用标准字距。页码默认居中。排版文字不加粗。二级标题与正文同段时，可在预览中选择“二级标题＋正文”。勾选文档网格后，正文按模板目标字数调整。分页以 WPS 打印预览为准。自定义页脚不覆盖。\n\n第三方组件  pugixml 1.15、miniz 3.0.2、nlohmann/json 3.11.3。许可随程序嵌入资源 102。");
     } else if(id==Reset || id==Import) {
         auto before=tpl;
         try {

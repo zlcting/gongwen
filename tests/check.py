@@ -158,7 +158,7 @@ class Format(unittest.TestCase):
         self.assertEqual(text(p),'保留  内容。')
         self.assertIsNone(node(p,'w:pPr/w:pStyle'))
         self.assertIsNone(node(p,'w:pPr/w:shd'))
-        self.assertIsNotNone(node(p,'w:r/w:rPr/w:b'))
+        self.assertEqual(get(node(p,'w:r/w:rPr/w:b'),'val'),'0')
         self.assertEqual(get(node(p,'w:r/w:rPr/w:shd'),'fill'),'FFDD00')
         self.assertEqual(get(node(p,'w:pPr/w:ind'),'firstLineChars'),'200')
         for r in p.findall('.//w:rPr',ns):
@@ -227,7 +227,7 @@ class Format(unittest.TestCase):
                 self.assertEqual(get(fonts,'ascii'),expected)
                 self.assertEqual(get(fonts,'eastAsia'),face)
                 if p is self.body[1]:
-                    self.assertIsNotNone(node(r,'w:rPr/w:b'))
+                    self.assertEqual(get(node(r,'w:rPr/w:b'),'val'),'0')
                     self.assertEqual(get(node(r,'w:rPr/w:color'),'val'),'AA1122')
         self.assertEqual([text(r) for r in self.body[1].findall('w:r',ns) if get(node(r,'w:rPr/w:rFonts'),'ascii')=='Times New Roman'],
                          ['800','700','WPS','1,200.50','+36.8%'])
@@ -250,6 +250,79 @@ class Format(unittest.TestCase):
         self.call({'page':False,'grid':False,'footer':False})
         self.assertEqual(get(node(self.body,'w:sectPr/w:pgMar'),'top'),'990')
         self.assertIsNone(node(self.body,'w:sectPr/w:docGrid'))
+    def test_soft_break_headings(self):
+        p=('<w:p><w:pPr><w:pageBreakBefore/><w:sectPr/></w:pPr><w:r><w:rPr><w:b/></w:rPr>'
+           '<w:t>引言。</w:t><w:br/><w:t>普通换行。</w:t><w:br w:type="textWrapping"/>'
+           '<w:t>    一</w:t></w:r><w:r><w:t>、重点任务</w:t><w:cr/><w:t>后续正文。</w:t></w:r></w:p>')
+        self.fixture(para('通知')+p+para('二、第二部分'))
+        roles=[x['role'] for x in self.call({'inspect':True})['lines']]
+        self.assertEqual(roles,['title','body','heading1','body','heading1'])
+        self.call({'roles':{'4':'body'}})
+        self.assertEqual([text(p) for p in self.body[:5]],['通知','引言。普通换行。','一、重点任务','后续正文。','二、第二部分'])
+        self.assertEqual(len(self.body.findall('.//w:br',ns)),1)
+        self.assertIsNotNone(node(self.body[1],'w:pPr/w:pageBreakBefore'))
+        self.assertIsNotNone(node(self.body[3],'w:pPr/w:sectPr'))
+        self.assertEqual(len(self.body.findall('.//w:sectPr',ns)),2)
+        self.assertEqual(len(self.body.findall('.//w:pageBreakBefore',ns)),1)
+        self.assertEqual(get(node(self.body[2],'w:r/w:rPr/w:rFonts'),'eastAsia'),'黑体')
+        self.assertEqual(get(node(self.body[4],'w:r/w:rPr/w:rFonts'),'eastAsia'),'仿宋_GB2312')
+    def test_break_exceptions(self):
+        def sample(tag,extra=''):
+            return '<w:p>'+extra+'<w:r><w:t>内容。</w:t>'+tag+'<w:t>一、内容</w:t></w:r></w:p>'
+        self.fixture(sample('<w:br w:type="page"/>')+sample('<w:br w:type="column"/>')+
+                     sample('<w:br/>','<w:pPr><w:numPr/></w:pPr>')+sample('<w:br/>','<w:r><w:drawing/></w:r>')+
+                     sample('<w:br/>').replace('一、内容','1.25元'))
+        self.call()
+        self.assertEqual(len(self.body.findall('w:p',ns)),5)
+        self.assertEqual(len(self.body.findall('.//w:br',ns)),5)
+    def test_no_paragraph_processing(self):
+        p='<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>说明。</w:t><w:br/><w:t>一、原则</w:t></w:r></w:p>'
+        self.fixture(p)
+        self.call({'paragraphs':False})
+        self.assertIn(p.encode(),self.parts['word/document.xml'])
+    def test_mixed_heading(self):
+        title='（一）核查“真的完成了吗？”与3.5%的数据。'
+        body='后续内容，2026年。'
+        self.fixture(para('文件标题')+para('　　'+title+body)+para('（二）独立标题。'))
+        self.assertEqual([x['role'] for x in self.call({'inspect':True})['lines']][1:],['inline2','heading2'])
+        self.call({'template':{'heading2':{'size':18}}})
+        p=self.body[1]
+        self.assertEqual(text(p),title+body)
+        groups={}
+        for r in p.findall('w:r',ns):
+            face=get(node(r,'w:rPr/w:rFonts'),'eastAsia')
+            groups[face]=groups.get(face,'')+text(r)
+            self.assertEqual(get(node(r,'w:rPr/w:sz'),'val'),'36' if face=='楷体_GB2312' else '32')
+        self.assertEqual(groups,{'楷体_GB2312':title,'仿宋_GB2312':body})
+        self.assertEqual(get(node(p,'w:pPr/w:jc'),'val'),'both')
+        self.assertEqual(get(node(p,'w:pPr/w:outlineLvl'),'val'),'9')
+        self.assertEqual(get(node(p,'w:pPr/w:keepNext'),'val'),'0')
+        self.assertEqual(get(node(self.body[2],'w:pPr/w:outlineLvl'),'val'),'1')
+    def test_original_bold_and_repeat(self):
+        p=('<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>（一）</w:t></w:r>'
+           '<w:r><w:rPr><w:b/><w:bCs/></w:rPr><w:t>分段标题。</w:t></w:r>'
+           '<w:r><w:t>正文1。</w:t></w:r></w:p>')
+        self.fixture(para('标题')+p+para('一、说明')+p)
+        self.call({'roles':{'3':'keep'}})
+        for n in self.body[:3]+[xml(self.parts['word/gw-default.xml'])]:
+            for pr in n.findall('.//w:rPr',ns):
+                for key in ('b','bCs'):self.assertEqual(get(node(pr,'w:'+key),'val'),'0')
+        self.assertIn(p.encode(),self.parts['word/document.xml'])
+        before=self.parts
+        self.src,self.dst=self.dst,self.dst.with_name('again.docx')
+        self.call({'roles':{'3':'keep'}})
+        self.assertEqual(self.parts,before)
+    def test_inline_override(self):
+        self.fixture(para('标题')+para('（一）前句。后句。')+para('前句。后句。'))
+        self.call({'roles':{'1':'heading2','2':'inline2'}})
+        self.assertEqual(get(node(self.body[1][-1],'w:rPr/w:rFonts'),'eastAsia'),'楷体_GB2312')
+        self.assertEqual(get(node(self.body[2][1],'w:rPr/w:rFonts'),'eastAsia'),'楷体_GB2312')
+        self.assertEqual(get(node(self.body[2][-1],'w:rPr/w:rFonts'),'eastAsia'),'仿宋_GB2312')
+    def test_prefix_without_period(self):
+        self.fixture(para('标题')+'<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>（一）工作重点</w:t></w:r>'
+                     '<w:r><w:t> 这是正文。</w:t></w:r></w:p>')
+        self.call()
+        self.assertEqual(get(node(self.body[1][-1],'w:rPr/w:rFonts'),'eastAsia'),'仿宋_GB2312')
     def test_damaged(self):
         self.src.write_bytes(b'bad')
         self.assertIn('error',self.call(error=True))
